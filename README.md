@@ -1,6 +1,6 @@
 # payload-plugin-invitations
 
-Invitations for Payload: send invite links that let a person join a site or group, with expiry, one-time use and a record of who invited whom.
+Invitations for Payload: a standalone plugin for inviting people to join a site. Nothing is built or released yet; the spec comes first, as a pull request.
 
 **Status:** early. Nothing has been tested yet; this line says what has and hasn't been tested as work lands.
 
@@ -12,4 +12,4 @@ Invitations for Payload: send invite links that let a person join a site or grou
 
 ## License
 
-Not decided yet. Private repos carry no license.
+MIT. Copyright (c) 2026 EXTANT APE.
