@@ -2,6 +2,7 @@ import { createLocalReq } from 'payload'
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 
 import { answerOffer, lookupOffer } from '../src/index.js'
+import { limiterSeam } from '../src/support.js'
 import { startSite, type Site, type U } from './harness.js'
 
 let h: Site
@@ -9,7 +10,7 @@ let ann: U
 let cam: U
 
 beforeAll(async () => {
-  h = await startSite({ limits: { link: { max: 3, seconds: 3600 }, send: { max: 2, seconds: 3600 } } })
+  h = await startSite({ limits: { proxies: 1, link: { max: 3, seconds: 3600 }, send: { max: 2, seconds: 3600 } } })
   ann = await h.make('ann@example.com', { staff: true })
   cam = await h.make('cam@example.com', { staff: true })
 })
@@ -48,9 +49,7 @@ describe('looking up and answering a link', () => {
 
   it('lets only the allowed count through when tries arrive together', async () => {
     const tries = await Promise.all(Array.from({ length: 12 }, () => open('whatever', '192.0.2.44')))
-    const allowed = tries.filter((t) => t.status !== 429).length
-    // Two tries at the same moment can only make the limit stricter, never looser.
-    expect(allowed).toBeLessThanOrEqual(3)
+    expect(tries.filter((t) => t.status !== 429)).toHaveLength(3)
   })
 
   it('stores no address in the clear', async () => {
@@ -60,13 +59,92 @@ describe('looking up and answering a link', () => {
     expect(rows).not.toContain('203.0.113.99')
   })
 
-  it('shares one bucket when there is no address at all, which only tightens the limit', async () => {
-    for (let i = 0; i < 3; i++) await lookupOffer(await req(), 'nope')
-    expect(await lookupOffer(await req(), 'nope')).toMatchObject({ ok: false, status: 429 })
+  it('refuses a try with no address by itself, so it can’t use up anyone else’s tries', async () => {
+    await h.invite(ann, { email: 'dan@example.com' })
+    const token = h.sent[0]!.token
+    for (let i = 0; i < 20; i++) expect(await lookupOffer(await req(), token)).toMatchObject({ ok: false, status: 429, error: 'rate-limited' })
+    const bare = await h.call('/invitations/offer', { body: { token } })
+    expect(bare.status).toBe(429)
+    expect(bare.text).not.toMatch(/Join|dan@example/)
+    expect(h.events.filter((e) => e.type === 'limitHit').every((e) => e.reason === 'no-address')).toBe(true)
+    // Only the send above took a slot. The refused tries wrote nothing.
+    expect(await h.raw('invitations-limits')).toHaveLength(1)
+    // The invited person, coming through the proxy, still gets in.
+    expect((await open(token)).status).toBe(200)
+  })
+
+  it('does not believe an address the caller wrote into x-forwarded-for', async () => {
+    await h.invite(ann, { email: 'dan@example.com' })
+    const token = h.sent[0]!.token
+    // The proxy adds the real address at the end. Whatever the caller put in front is ignored, so rotating it buys nothing.
+    const guess = (i: number) => h.call('/invitations/offer', { body: { token: `guess-${i}` }, headers: { 'x-forwarded-for': `10.9.8.${i}, 198.51.100.50` } })
+    const statuses: number[] = []
+    for (let i = 0; i < 20; i++) statuses.push((await guess(i)).status)
+    expect(statuses.filter((s) => s === 404)).toHaveLength(3)
+    expect(statuses.filter((s) => s === 429)).toHaveLength(17)
+    // Writing the invited person's address in front spends none of their tries.
+    for (let i = 0; i < 5; i++) await h.call('/invitations/offer', { body: { token: 'x' }, headers: { 'x-forwarded-for': '203.0.113.9, 198.51.100.50' } })
+    expect((await open(token, '203.0.113.9')).status).toBe(200)
+    // x-real-ip is never read.
+    expect((await h.call('/invitations/offer', { body: { token }, headers: { 'x-real-ip': '203.0.113.77' } })).status).toBe(429)
+  })
+
+  it('reads the entry its outermost proxy wrote when there are two proxies, and refuses a shorter list', async () => {
+    const two = await startSite({ limits: { proxies: 2, link: { max: 1 } } })
+    const ask = (xff: string) => two.call('/invitations/offer', { body: { token: 'x' }, headers: { 'x-forwarded-for': xff } })
+    expect((await ask('6.6.6.6, 203.0.113.9, 10.0.0.1')).status).toBe(404)
+    expect((await ask('7.7.7.7, 203.0.113.9, 10.0.0.1')).status).toBe(429)
+    expect((await ask('7.7.7.7, 203.0.113.10, 10.0.0.1')).status).toBe(404)
+    expect((await ask('10.0.0.1')).status).toBe(429)
+    await two.stop()
+  })
+
+  it('lets exactly the limit through when tries overlap between the read and the write', async () => {
+    const roomy = await startSite({ limits: { proxies: 1, link: { max: 10 }, send: { max: 3 } } })
+    try {
+      for (let round = 0; round < 3; round++) {
+        // Hold all twelve after they have read the slots, then let them write at once.
+        let arrived = 0
+        let release!: () => void
+        const gate = new Promise<void>((resolve) => (release = resolve))
+        limiterSeam.afterRead = async () => {
+          if (++arrived === 12) release()
+          await gate
+        }
+        const tries = await Promise.all(Array.from({ length: 12 }, () => roomy.call('/invitations/offer', { body: { token: 'x' }, headers: { 'x-forwarded-for': `192.0.2.${round}` } })))
+        limiterSeam.afterRead = undefined
+        expect(arrived).toBe(12)
+        expect(tries.filter((t) => t.status === 404)).toHaveLength(10)
+        expect(tries.filter((t) => t.status === 429)).toHaveLength(2)
+      }
+      // Eight sends at once from one sender with a limit of three: three are saved.
+      const staff = await roomy.make('s@example.com', { staff: true })
+      let arrived = 0
+      let release!: () => void
+      const gate = new Promise<void>((resolve) => (release = resolve))
+      limiterSeam.afterRead = async () => {
+        if (++arrived === 8) release()
+        await gate
+      }
+      const sends = await Promise.all(Array.from({ length: 8 }, (_, i) => roomy.refused(roomy.invite(staff, { email: `p${i}@example.com` }))))
+      limiterSeam.afterRead = undefined
+      expect(sends.filter((e) => e === null)).toHaveLength(3)
+      expect(sends.filter((e) => e?.status === 429)).toHaveLength(5)
+      expect(roomy.sent).toHaveLength(3)
+      expect((await roomy.payload.count({ collection: 'invitations' as never, overrideAccess: true })).totalDocs).toBe(3)
+    } finally {
+      limiterSeam.afterRead = undefined
+      await roomy.stop()
+    }
+  })
+
+  it('keeps every slot unique in the database', async () => {
+    const model = (h.payload.db as unknown as { collections: Record<string, { collection: { indexes: () => Promise<{ key: Record<string, number>; unique?: boolean }[]> } }> }).collections['invitations-limits']!
+    expect((await model.collection.indexes()).some((i) => i.key.slot === 1 && i.unique === true)).toBe(true)
   })
 
   it('lets the window pass', async () => {
-    const quick = await startSite({ limits: { link: { max: 1, seconds: 1 } } })
+    const quick = await startSite({ limits: { proxies: 1, link: { max: 1, seconds: 1 } } })
     const asks = () => quick.call('/invitations/offer', { body: { token: 'x' }, headers: { 'x-forwarded-for': '203.0.113.5' } })
     expect((await asks()).status).toBe(404)
     expect((await asks()).status).toBe(429)
@@ -96,7 +174,14 @@ describe('sending', () => {
     expect((await h.call('/invitations', { body: { email: 'r@example.com', offers: [{ kind: 'member' }] }, token: await h.login('ann@example.com') })).status).toBe(429)
   })
 
-  it('does not spend a try on an invitation that was refused for another reason', async () => {
+  it('spends a try on a duplicate, so the refusal can’t be used to test addresses for free', async () => {
+    await h.invite(ann, { email: 'a1@example.com' })
+    expect((await h.refused(h.invite(ann, { email: 'a1@example.com' })))?.status).toBe(409)
+    expect((await h.refused(h.invite(ann, { email: 'a2@example.com' })))?.status).toBe(429)
+    expect(h.sent).toHaveLength(1)
+  })
+
+  it('does not spend a try on an invitation whose shape was refused', async () => {
     for (let i = 0; i < 5; i++) await h.refused(h.invite(ann, { email: 'ann@example.com' }))
     await h.invite(ann, { email: 'a1@example.com' })
     await h.invite(ann, { email: 'a2@example.com' })
@@ -105,33 +190,35 @@ describe('sending', () => {
 
 describe('every limit fails closed', () => {
   it('refuses when the counter can’t be read', async () => {
-    const original = h.payload.count
-    h.payload.count = ((args: { collection: string }) => (args.collection === 'invitations-limits' ? Promise.reject(new Error('db down')) : original.call(h.payload, args as never))) as never
+    const original = h.payload.find
+    h.payload.find = ((args: { collection: string }) => (args.collection === 'invitations-limits' ? Promise.reject(new Error('db down')) : original.call(h.payload, args as never))) as never
     try {
       expect((await open('anything')).status).toBe(429)
       expect((await h.refused(h.invite(ann, { email: 'q@example.com' })))?.status).toBe(429)
     } finally {
-      h.payload.count = original
+      h.payload.find = original
     }
     expect(h.sent).toHaveLength(0)
   })
 
   it('refuses when the counter can’t be written', async () => {
-    const original = h.payload.create
-    h.payload.create = ((args: { collection: string }) => (args.collection === 'invitations-limits' ? Promise.reject(new Error('db down')) : original.call(h.payload, args as never))) as never
+    const original = h.payload.db.create
+    h.payload.db.create = ((args: { collection: string }) => (args.collection === 'invitations-limits' ? Promise.reject(new Error('db down')) : original.call(h.payload.db, args as never))) as never
     try {
       expect((await open('anything')).status).toBe(429)
+      expect((await h.refused(h.invite(ann, { email: 'q@example.com' })))?.status).toBe(429)
     } finally {
-      h.payload.create = original
+      h.payload.db.create = original
     }
+    expect(h.sent).toHaveLength(0)
   })
 
   it('refuses on a nonsense rule', async () => {
-    const bad = await startSite({ limits: { link: { max: Number.NaN } } })
-    expect((await bad.call('/invitations/offer', { body: { token: 'x' } })).status).toBe(429)
+    const bad = await startSite({ limits: { proxies: 1, link: { max: Number.NaN } } })
+    expect((await bad.call('/invitations/offer', { body: { token: 'x' }, headers: { 'x-forwarded-for': '203.0.113.5' } })).status).toBe(429)
     await bad.stop()
-    const negative = await startSite({ limits: { link: { seconds: -5 } } })
-    expect((await negative.call('/invitations/offer', { body: { token: 'x' } })).status).toBe(429)
+    const negative = await startSite({ limits: { proxies: 1, link: { seconds: -5 } } })
+    expect((await negative.call('/invitations/offer', { body: { token: 'x' }, headers: { 'x-forwarded-for': '203.0.113.5' } })).status).toBe(429)
     await negative.stop()
   })
 })
@@ -166,17 +253,27 @@ describe('the host’s own limiter', () => {
     await own.stop()
   })
 
-  it('can read the address its own way, and a throwing reader falls back to the shared bucket', async () => {
+  it('can read the address its own way, and a reader that throws or returns nothing refuses the try', async () => {
+    let mode: 'header' | 'throw' | 'nothing' = 'header'
     const odd = await startSite({
       limits: {
         link: { max: 1 },
-        addressOf: () => {
-          throw new Error('no address')
+        addressOf: (r) => {
+          if (mode === 'throw') throw new Error('no address')
+          return mode === 'nothing' ? undefined : (r.headers.get('x-client') ?? undefined)
         },
       },
     })
-    expect((await odd.call('/invitations/offer', { body: { token: 'x' }, headers: { 'x-forwarded-for': '1.1.1.1' } })).status).toBe(404)
-    expect((await odd.call('/invitations/offer', { body: { token: 'x' }, headers: { 'x-forwarded-for': '2.2.2.2' } })).status).toBe(429)
+    const ask = (client: string) => odd.call('/invitations/offer', { body: { token: 'x' }, headers: { 'x-client': client, 'x-forwarded-for': '9.9.9.9' } })
+    expect((await ask('a')).status).toBe(404)
+    expect((await ask('a')).status).toBe(429)
+    expect((await ask('b')).status).toBe(404)
+    mode = 'throw'
+    expect((await ask('c')).status).toBe(429)
+    mode = 'nothing'
+    expect((await ask('d')).status).toBe(429)
+    mode = 'header'
+    expect((await ask('c')).status).toBe(404)
     await odd.stop()
   })
 })

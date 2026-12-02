@@ -2,7 +2,7 @@
 
 Invitations for Payload: invite people by an emailed link that works once, with hashed tokens, expiry, withdrawal, an answer the person confirms with a button, limits that fail closed and audit hooks.
 
-**Status:** first build, not published. The tests pass against an in-memory MongoDB replica set with made-up data: 59 of them, covering access through the Local API, REST and GraphQL, the lock after send, withdrawal, expiry, rate limits, and 16 answers to one link at the same moment (one wins). It has not run on a live site, and it hasn't been tried with a real mail service or behind a real proxy. Invite codes handed over in person, per-site scoping, held invitations, batch send and React components are designed (`docs/architecture/0001-design.md`) and aren't built yet.
+**Status:** first build, not published. The tests pass against an in-memory MongoDB replica set with made-up data: 85 of them, covering access through the Local API, REST and GraphQL, the lock after send, withdrawal, expiry, rate limits, 16 answers to one link at the same moment (one wins), 8 sends to one address at the same moment (one is saved) and 12 tries at the same moment against a limit of 10 (10 pass). It has not run on a live site, and it hasn't been tried with a real mail service or behind a real proxy. Invite codes handed over in person, per-site scoping, held invitations, batch send and React components are designed (`docs/architecture/0001-design.md`) and aren't built yet.
 
 ## What it does
 
@@ -12,9 +12,9 @@ Invitations for Payload: invite people by an emailed link that works once, with 
 - Changes nothing when a link is opened. Your page asks the plugin what is offered, and the person presses a button to accept some of it, all of it or none. A mail scanner that follows links accepts nothing.
 - Grants nothing by itself. When the person accepts, the plugin calls your `grant` function for each accepted offer, and your code adds the membership, role or seat under your own rules.
 - Spends a link in one conditional write. If two answers arrive at the same moment, one wins and the other reads a dead link.
-- Lets staff withdraw a waiting invitation. The hash is cleared in the same step, so the link stops working at once. The record and its history stay.
-- Locks a sent invitation. After the save, the only change that lands is a withdrawal. Edits to the address, the offers, the answer or the history are dropped, for server code too.
-- Limits tries per network address (looking up or answering a link) and per sender (invitations sent). Every limit fails closed: if the counter can't be read, the try is refused.
+- Lets staff withdraw a waiting invitation, and lets the sender withdraw their own. The hash is cleared in the same step, so the link stops working at once. The record and its history stay.
+- Locks a sent invitation. After the save, the only change that lands is a withdrawal. Any other update is refused with a 400, for server code too, and returns nothing from the record. An update answers with the record only to someone `canManage` passes. A sender who withdraws their own invitation gets the id and the new status back.
+- Limits tries per network address (looking up or answering a link) and per sender (invitations sent). Every limit fails closed: if the counter can't be read, or the request has no address the site can trust, the try is refused.
 - Gives one answer for every dead link. Wrong, malformed, expired, used or withdrawn all return the same status and the same words.
 - Calls your `onEvent` function at each step, so the trail lands in whatever audit log your site keeps. Events never carry a token, a hash or free text.
 - Leaves email to you. The plugin calls your `send` function with the link, and your code writes and sends the message.
@@ -27,7 +27,7 @@ Access passes only on an exact `true` from your functions. A function that throw
 npm install @extantape/payload-plugin-invitations
 ```
 
-For Payload 3 (`^3.80.0`) on Node 22 or later. The built-in limit counter is a normal Payload collection. On MongoDB it adds one index so old rows clear themselves, and the limits work without it.
+For Payload 3 (`^3.80.0`) on Node 22 or later. The built-in limit counter is a normal Payload collection with a unique field, and the invitations collection has one unique field too. Both rules need their unique index in the database, so run your migrations on a SQL adapter. On MongoDB the plugin makes sure of the two indexes at startup, and adds a third so old counter rows clear themselves.
 
 ```ts
 import { invitations } from '@extantape/payload-plugin-invitations'
@@ -42,6 +42,7 @@ export default buildConfig({
       canInvite: ({ req }) => req.user?.role === 'admin',
       canManage: ({ req }) => req.user?.role === 'admin',
       linkUrl: 'https://example.com/invite', // the link ends with ?token=...
+      limits: { proxies: 1 }, // one proxy in front of the site; see "The caller's address" below
       send: async ({ req, invitation, url }) => {
         await req.payload.sendEmail({ to: invitation.email, subject: 'You are invited', text: url })
       },
@@ -58,25 +59,32 @@ export default buildConfig({
 | Option | What it sets | Default |
 |---|---|---|
 | `offers` | The kinds of thing an invitation can offer: `value`, `label`, and an optional `relationTo` list of collections the target comes from. With `relationTo`, every offer of that kind needs a target. | required |
-| `grant({ req, invitation, offer, user })` | Your code that gives one accepted offer to the account. Throwing refuses that offer and the others carry on. | required |
-| `send({ req, invitation, url })` | Your code that emails the link. Called once, after the save. If it throws, the invitation stays waiting and the history says so. | required |
+| `grant({ req, invitation, offer, user })` | Your code that gives one accepted offer to the account. Throwing refuses that offer and the others carry on. The person answering is told it was refused, with no reason. The record and the events say only that the person accepted, so keep your own note of a refusal if you need one. | required |
+| `send({ req, invitation, url })` | Your code that emails the link. Called once, after the save is committed, so a save that is rolled back sends nothing. If it throws, the invitation stays waiting and the history says so. | required |
 | `linkUrl` | The page where the person opens the invitation. A string gets `?token=<token>` added. A function gets the token and returns the whole address. | required |
-| `canInvite({ req, data })` | Who may send this invitation. Only an exact `true` passes. Also lets someone withdraw an invitation they could have sent. | nobody |
-| `canManage({ req, doc })` | Who may read and withdraw it. Only an exact `true` passes. | nobody |
+| `canInvite({ req, data, operation })` | Who may send this invitation. Only an exact `true` passes. `operation` is `create` for a send. When the sender of a waiting invitation withdraws it, the function is asked again with `operation: 'withdraw'` and the stored record as `data`. Nobody else is asked about a withdrawal. | nobody |
+| `canManage({ req, doc })` | Who may read it, and withdraw it whoever sent it. Only an exact `true` passes. | nobody |
 | `canDelete({ req, doc })` | Who may delete a record. Only an exact `true` passes. | nobody |
-| `canAccept({ req, invitation, offers, user })` | Whether the account may take these offers. Return `true` to allow, or a string with the reason to refuse before anything is spent. | allows, and `grant` decides |
-| `onEvent(event)` | Receives each step: `created`, `sent`, `sendFailed`, `withdrawn`, `answered`, `offerAccepted`, `offerDeclined`, `offerRefused`, `limitHit`. A failure is logged and changes nothing. | does nothing |
+| `canAccept({ req, invitation, offers, user })` | Whether the account may take these offers. Only an exact `true` allows. Anything else refuses before anything is spent, with one plain message that is the same for every reason and every caller. Explain your rules on your own page. | allows, and `grant` decides |
+| `onEvent(event)` | Receives each step: `created`, `sent`, `sendFailed`, `withdrawn`, `answered`, `offerAccepted`, `offerDeclined`, `limitHit`. `offerAccepted` means the person took the offer and `grant` was called. A failure is logged and changes nothing. | does nothing |
 | `senderLabel(user)` | A name for the sender on the offer page. | none |
 | `isReadOnly(req)` | Return `true` for a session that must not write, such as an administrator viewing the site as someone else. Every write and answer is refused. | never read-only |
-| `limits` | `link` and `send` each take `{ max, seconds }` (10 an hour and 50 an hour). `allow(name, subject)` brings your own limiter, and the plugin then stores no counters. `addressOf(req)` reads the caller's address. | built-in counter |
+| `limits` | `proxies` or `addressOf(req)` says where the caller's address comes from, and one of them is required. `link` and `send` each take `{ max, seconds }` (10 an hour and 50 an hour). `allow(name, subject)` brings your own limiter, and the plugin then stores no counters. | built-in counter |
 | `linkDays` | How long an emailed link lasts. | `7` |
 | `slug` | The collection's slug. The counter's is `<slug>-limits`. | `invitations` |
 | `usersSlug` | Your auth collection. | `admin.user`, else `users` |
 | `secret` | The key for hashing tokens. Changing it ends every waiting link. | Payload's own secret |
-| `enabled` | Off keeps the collection and refuses every send and answer. | `true` |
+| `enabled` | Off keeps the collection and refuses every send and answer. Only `true` or `false` is taken, and anything else stops the site at startup. | `true` |
 | `overrides` | `labels`, `group` and extra `fields` for the collection. Extra fields can be filled at create and are locked after. | none |
 
-The network address defaults to the first `x-forwarded-for` entry, then `x-real-ip`. Behind a proxy that doesn't overwrite those headers, a caller can invent them, so pass `limits.addressOf`. With no address at all, every caller shares one bucket.
+### The caller's address
+
+The link limit counts per network address, and a caller can write anything into `x-forwarded-for`. So the plugin reads no header until you say which part of it your own proxies wrote, and it won't start until you do.
+
+- `limits.proxies` is the number of proxies you run in front of the site, each adding the address it saw to the end of `x-forwarded-for`. With `1` the plugin reads the last entry. With `2` it reads the one before it. Everything further left came from the caller and is ignored. `x-real-ip` is never read.
+- `limits.addressOf(req)` reads the address your own way and is used in place of `proxies`.
+
+A request with no address, because the header is missing, shorter than `proxies` or your function returned nothing, is refused with a 429. It is refused by itself and shares a counter with nobody, so it can't use up another person's tries. If you set `proxies` higher than the real number, callers can pick their own address again.
 
 ## Endpoints
 
@@ -91,8 +99,13 @@ The same two functions are exported for server code: `lookupOffer(req, token)` a
 
 ## Limits to know
 
-- One waiting invitation per address is checked at the save. Two saves at the very same moment can both pass.
-- The answer is written in two steps. The link is spent first, then each offer is granted, then the per-offer result is recorded. If the last write fails, the link stays spent and the grants stand, and an error is logged.
+- One waiting invitation per sender and address. A second send is refused with a 409 while the sender's first one waits, and a unique field holds that against sends at the very same moment: one is saved and one email goes out. Over REST the others read the same 409. Through the Local API and GraphQL the ones that reach the database read Payload's own validation error.
+- Two different senders can each have a waiting invitation to the same address. A sender is told about a waiting invitation only if they sent it or `canManage` lets them read it. Telling them about anyone else's would show who has been invited.
+- A duplicate send, and a send whose target can't be found, each cost one of the sender's tries. A target is looked up under the sender's own read access, so a target they can't read and a target that doesn't exist get the same answer.
+- The answer's writes carry the request. If your code opened a transaction on it, they join that transaction and are undone with it. The limit counters are written outside it on purpose, so a try stays counted. The plugin does not check at startup that the database supports transactions.
+- The answer is one write: it spends the link and records what the person chose for each offer. Then `grant` runs for each accepted offer. Whether a grant went through is told to the person answering and to nobody else. It isn't stored, it isn't in the history and no event carries it, so staff reading a record can't tell a refused grant from a given one.
+- The email is sent after the save commits. To know when that is, the plugin wraps the database adapter's `commitTransaction` and `rollbackTransaction` at startup. The `sent` history line is written after the email, so the record a save returns shows only `created`.
+- The internal `tokenHash` and `liveKey` fields are taken out of the GraphQL types by editing the types Payload built, which leans on how `graphql` keeps a type's fields. A test fails if a new version changes that. Their values are refused by field access either way.
 - A list read by staff runs `canManage` on every record, so it suits the hundreds or low thousands of records an invitation list holds.
 - A waiting record past its date reads as `expired`. Nothing is written when one expires.
 - Tests ran on MongoDB only.

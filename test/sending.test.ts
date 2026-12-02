@@ -1,5 +1,6 @@
 import { configToSchema } from '@payloadcms/graphql'
-import { graphql } from 'graphql'
+import { graphql, printSchema } from 'graphql'
+import { commitTransaction, createLocalReq, initTransaction, killTransaction } from 'payload'
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 
 import { invitations } from '../src/index.js'
@@ -41,7 +42,8 @@ describe('sending an invitation', () => {
     expect(days).toBeGreaterThan(6.99)
     expect(days).toBeLessThan(7.01)
     expect(made.offers[0].label).toBe('Member of the club')
-    expect(made.history.map((x: { what: string }) => x.what)).toEqual(['created', 'sent'])
+    // The email goes out after the save is committed, so the copy the save returns was made before it.
+    expect(made.history.map((x: { what: string }) => x.what)).toEqual(['created'])
     expect(h.sent).toHaveLength(1)
     expect(h.sent[0]!.to).toBe('dan@example.com')
     expect(h.sent[0]!.token).toMatch(/^[A-Za-z0-9_-]{32}$/)
@@ -297,19 +299,25 @@ describe('the lock after send', () => {
     return JSON.stringify(row)
   }
 
-  it('drops every edit through Local, REST, GraphQL and server code', async () => {
+  it('refuses every edit through Local, REST, GraphQL and server code, and nothing changes', async () => {
     const made = await h.invite(ann, { name: 'Dan', note: 'Hello' })
     const before = await snapshot(made.id)
-    await h.payload.update({ collection: 'invitations' as never, id: made.id, data: attempt as never, user: h.as(ann), overrideAccess: false })
+    const local = await h.refused(h.payload.update({ collection: 'invitations' as never, id: made.id, data: attempt as never, user: h.as(ann), overrideAccess: false }))
+    expect(local?.status).toBe(400)
+    expect(local?.message).toMatch(/can only be withdrawn/)
     expect(await snapshot(made.id)).toBe(before)
-    await h.payload.update({ collection: 'invitations' as never, id: made.id, data: attempt as never, overrideAccess: true })
+    const server = await h.refused(h.payload.update({ collection: 'invitations' as never, id: made.id, data: attempt as never, overrideAccess: true }))
+    expect(server?.status).toBe(400)
     expect(await snapshot(made.id)).toBe(before)
     const token = await h.login('ann@example.com')
-    await h.call(`/invitations/${made.id}`, { method: 'PATCH', token, body: attempt })
+    const rest = await h.call(`/invitations/${made.id}`, { method: 'PATCH', token, body: attempt })
+    expect(rest.status).toBe(400)
+    expect(rest.text).toMatch(/can only be withdrawn/)
     expect(await snapshot(made.id)).toBe(before)
     const { schema } = configToSchema(h.payload.config)
     const m = `mutation { updateInvitation(id: "${made.id}", data: { email: "changed@example.com", name: "Changed", status: answered }) { id } }`
-    await graphql({ schema, source: m, contextValue: { req: await h.gqlReq(ann) } })
+    const gql = (await graphql({ schema, source: m, contextValue: { req: await h.gqlReq(ann) } })) as { errors?: { message: string }[] }
+    expect(gql.errors?.[0]?.message).toMatch(/can only be withdrawn/)
     expect(await snapshot(made.id)).toBe(before)
   })
 
@@ -355,12 +363,21 @@ describe('the lock after send', () => {
     expect((await h.refused(h.payload.update({ collection: 'invitations' as never, id: second.id, data: { status: 'withdrawn' } as never, user: h.as(ann), overrideAccess: false })))?.status).toBe(400)
   })
 
-  it('lets someone who could have sent it withdraw it, though they can’t read it', async () => {
-    const made = await h.invite(ann, {})
-    h.rules.canManage = () => false
-    h.rules.canInvite = ({ req }) => String((req.user as { id: unknown }).id) === String(ben.id)
-    await h.payload.update({ collection: 'invitations' as never, id: made.id, data: { status: 'withdrawn' } as never, user: h.as(ben), overrideAccess: false })
+  it('lets the sender withdraw their own invitation, though they can’t read it, and answers with the id and status only', async () => {
+    h.rules.canInvite = () => true
+    const made = await h.invite(ben, { note: 'Private note' })
+    const out = (await h.payload.update({ collection: 'invitations' as never, id: made.id, data: { status: 'withdrawn' } as never, user: h.as(ben), overrideAccess: false })) as unknown as Record<string, unknown>
+    expect(out).toEqual({ id: made.id, status: 'withdrawn' })
     expect((await h.stored(made.id))!.status).toBe('withdrawn')
+    const second = await h.invite(ben, { email: 'zed@example.com', note: 'Private note' })
+    const rest = await h.call(`/invitations/${second.id}`, { method: 'PATCH', body: { status: 'withdrawn' }, token: await h.login('ben@example.com') })
+    expect(rest.status).toBe(200)
+    expect(rest.json.doc).toEqual({ id: second.id, status: 'withdrawn' })
+    expect(rest.text).not.toMatch(/zed@example\.com|Private note|history|invitedBy/)
+    // Staff, who may read it, get the record back.
+    const third = await h.invite(ben, { email: 'yan@example.com' })
+    const staff = await h.call(`/invitations/${third.id}`, { method: 'PATCH', body: { status: 'withdrawn' }, token: await h.login('ann@example.com') })
+    expect(staff.json.doc.email).toBe('yan@example.com')
   })
 
   it('deletes only when canDelete says exactly true, and never by a bulk query', async () => {
@@ -378,8 +395,302 @@ describe('the lock after send', () => {
   })
 })
 
+describe('an update is never a way to read', () => {
+  const secrets = /eve@example\.com|Private note|Eve Q|history|invitedBy|expires/
+  const gqlUpdate = async (user: U, id: unknown, data: string) => {
+    const { schema } = configToSchema(h.payload.config)
+    const source = `mutation { updateInvitation(id: "${id}", data: ${data}) { id email name note status expires history { what } } }`
+    return (await graphql({ schema, source, contextValue: { req: await h.gqlReq(user) } })) as { errors?: { message: string }[]; data?: { updateInvitation?: Record<string, unknown> | null } | null }
+  }
+
+  it('gives someone who may invite nothing back from an empty or made-up update of another sender’s record, over Local, REST and GraphQL', async () => {
+    const made = await h.invite(ann, { email: 'eve@example.com', name: 'Eve Q', note: 'Private note' })
+    h.rules.canInvite = () => true
+    const before = JSON.stringify(await h.stored(made.id))
+    const benToken = await h.login('ben@example.com')
+    for (const body of [{}, { name: 'x' }, { status: 'pending' }, { status: 'withdrawn' }]) {
+      const local = await h.refused(h.payload.update({ collection: 'invitations' as never, id: made.id, data: body as never, user: h.as(ben), overrideAccess: false }))
+      expect(local?.status).toBe(403)
+      expect(local?.message ?? '').not.toMatch(secrets)
+      const rest = await h.call(`/invitations/${made.id}`, { method: 'PATCH', body, token: benToken })
+      expect(rest.status).toBe(403)
+      expect(rest.text).not.toMatch(secrets)
+    }
+    for (const data of ['{}', '{ name: "x" }', '{ status: withdrawn }']) {
+      const gql = await gqlUpdate(ben, made.id, data)
+      expect(gql.errors?.length).toBeGreaterThan(0)
+      expect(JSON.stringify(gql)).not.toMatch(secrets)
+    }
+    // A bulk update is no way in either.
+    const bulk = await h.payload.update({ collection: 'invitations' as never, where: { id: { exists: true } }, data: {} as never, user: h.as(ben), overrideAccess: false }).catch((e: { status?: number }) => e)
+    expect(JSON.stringify(bulk)).not.toMatch(secrets)
+    expect(JSON.stringify(await h.stored(made.id))).toBe(before)
+  })
+
+  it('refuses an update that is not a withdrawal on the sender’s own record, with no record data, and changes nothing', async () => {
+    h.rules.canInvite = () => true
+    const made = await h.invite(ben, { email: 'eve@example.com', name: 'Eve Q', note: 'Private note' })
+    const before = JSON.stringify(await h.stored(made.id))
+    const benToken = await h.login('ben@example.com')
+    for (const body of [{}, { name: 'x' }, { status: 'pending' }, { status: 'answered' }]) {
+      const local = await h.refused(h.payload.update({ collection: 'invitations' as never, id: made.id, data: body as never, user: h.as(ben), overrideAccess: false }))
+      expect(local?.status).toBe(400)
+      expect(local?.message).toMatch(/can only be withdrawn/)
+      const rest = await h.call(`/invitations/${made.id}`, { method: 'PATCH', body, token: benToken })
+      expect(rest.status).toBe(400)
+      expect(rest.text).toMatch(/can only be withdrawn/)
+      expect(rest.text).not.toMatch(secrets)
+    }
+    const gql = await gqlUpdate(ben, made.id, '{}')
+    expect(gql.errors?.[0]?.message).toMatch(/can only be withdrawn/)
+    expect(JSON.stringify(gql)).not.toMatch(secrets)
+    expect(JSON.stringify(await h.stored(made.id))).toBe(before)
+    // The withdrawal itself answers with the id and status over GraphQL too.
+    const out = await gqlUpdate(ben, made.id, '{ status: withdrawn }')
+    expect(out.data?.updateInvitation).toMatchObject({ status: 'withdrawn', email: null, name: null, note: null, expires: null, history: null })
+    expect((await h.stored(made.id))!.status).toBe('withdrawn')
+  })
+})
+
+describe('who may withdraw', () => {
+  it('refuses someone who may invite and did not send it, over Local, REST and GraphQL, and the link keeps working', async () => {
+    const made = await h.invite(ann, { email: 'eve@example.com' })
+    const token = h.sent[0]!.token
+    const asked: string[] = []
+    h.rules.canInvite = ({ operation }) => {
+      asked.push(operation)
+      return true
+    }
+    const local = await h.refused(h.payload.update({ collection: 'invitations' as never, id: made.id, data: { status: 'withdrawn' } as never, user: h.as(ben), overrideAccess: false }))
+    expect(local?.status).toBe(403)
+    expect(local?.message).toMatch(/not allowed/i)
+    const rest = await h.call(`/invitations/${made.id}`, { method: 'PATCH', body: { status: 'withdrawn' }, token: await h.login('ben@example.com') })
+    expect(rest.status).toBe(403)
+    const { schema } = configToSchema(h.payload.config)
+    const m = `mutation { updateInvitation(id: "${made.id}", data: { status: withdrawn }) { id } }`
+    expect(((await graphql({ schema, source: m, contextValue: { req: await h.gqlReq(ben) } })) as { errors?: unknown[] }).errors?.length).toBeGreaterThan(0)
+    // The host was never asked about a withdrawal by someone who isn't the sender.
+    expect(asked).toEqual([])
+    const row = (await h.stored(made.id))!
+    expect(row.status).toBe('pending')
+    expect(row.tokenHash).toMatch(/^[0-9a-f]{64}$/)
+    expect(await (await import('../src/index.js')).lookupOffer(await h.gqlReq(), token)).toMatchObject({ ok: true })
+    expect(h.events.map((e) => e.type)).toEqual(['created', 'sent'])
+  })
+
+  it('tells the host a withdrawal from a send, and the host can refuse the sender’s withdrawal', async () => {
+    const asked: { operation: string; id: unknown; email: unknown }[] = []
+    let allowWithdraw = false
+    h.rules.canInvite = ({ operation, data }) => {
+      asked.push({ operation, id: data.id ?? null, email: data.email })
+      return operation === 'create' || allowWithdraw
+    }
+    const made = await h.invite(ben, { email: 'eve@example.com' })
+    expect(asked.map((a) => a.operation)).toEqual(['create'])
+    asked.length = 0
+    const withdraw = () => h.refused(h.payload.update({ collection: 'invitations' as never, id: made.id, data: { status: 'withdrawn' } as never, user: h.as(ben), overrideAccess: false }))
+    expect((await withdraw())?.status).toBe(403)
+    expect(asked).toEqual([{ operation: 'withdraw', id: made.id, email: 'eve@example.com' }])
+    expect((await h.stored(made.id))!.status).toBe('pending')
+    allowWithdraw = true
+    expect(await withdraw()).toBeNull()
+    expect((await h.stored(made.id))!.status).toBe('withdrawn')
+  })
+
+  it('lets staff withdraw another sender’s invitation without asking canInvite', async () => {
+    let asked = 0
+    h.rules.canInvite = () => {
+      asked++
+      return true
+    }
+    const made = await h.invite(ben, { email: 'eve@example.com' })
+    asked = 0
+    await h.payload.update({ collection: 'invitations' as never, id: made.id, data: { status: 'withdrawn' } as never, user: h.as(ann), overrideAccess: false })
+    expect(asked).toBe(0)
+    expect((await h.stored(made.id))!.status).toBe('withdrawn')
+  })
+})
+
+describe('what a sender can learn while sending', () => {
+  it('does not tell a sender about another sender’s waiting invitation to an address', async () => {
+    const first = await h.invite(ann, { email: 'eve@example.com' })
+    h.rules.canInvite = () => true
+    // Ben can't read Ann's invitation, so his send to the same address goes ahead like any other.
+    const benToken = await h.login('ben@example.com')
+    const rest = await h.call('/invitations', { body: { email: 'eve@example.com', offers: [{ kind: 'member' }] }, token: benToken })
+    expect(rest.status).toBe(201)
+    const fresh = await h.call('/invitations', { body: { email: 'nobody-yet@example.com', offers: [{ kind: 'member' }] }, token: benToken })
+    expect(fresh.status).toBe(201)
+    expect(Object.keys(rest.json.doc).sort()).toEqual(Object.keys(fresh.json.doc).sort())
+    expect((await h.stored(first.id))!.status).toBe('pending')
+    // His own waiting invitation is his to know about.
+    const own = await h.refused(h.invite(ben, { email: 'eve@example.com' }))
+    expect(own?.status).toBe(409)
+    // Staff may read Ben's invitation, so staff are told.
+    const staff = await h.refused(h.invite(ann, { email: 'nobody-yet@example.com' }))
+    expect(staff?.status).toBe(409)
+    expect(h.sent.map((s) => s.to)).toEqual(['eve@example.com', 'eve@example.com', 'nobody-yet@example.com'])
+  })
+
+  it('gives one answer for a target the sender can’t read and a target that doesn’t exist', async () => {
+    const hiddenTeam = (await h.payload.create({ collection: 'teams', data: { name: 'Night watch', hidden: true } as never })) as { id: string | number }
+    h.rules.canInvite = () => true
+    const benToken = await h.login('ben@example.com')
+    const send = (value: unknown) => h.call('/invitations', { body: { email: 'eve@example.com', offers: [{ kind: 'captain', target: { relationTo: 'teams', value } }] }, token: benToken })
+    const hidden = await send(hiddenTeam.id)
+    const missing = await send('0123456789abcdef01234567')
+    expect(hidden.status).toBe(400)
+    expect(missing.status).toBe(400)
+    expect(hidden.text).toBe(missing.text)
+    expect(hidden.text).toMatch(/wasn’t found/)
+    expect(await h.raw('invitations')).toHaveLength(0)
+    expect(h.sent).toHaveLength(0)
+    // A team he can read works, and staff can offer the hidden one.
+    expect((await send(team.id)).status).toBe(201)
+    await h.invite(ann, { email: 'zoe@example.com', offers: [{ kind: 'captain', target: { relationTo: 'teams', value: hiddenTeam.id } }] })
+  })
+
+  it('sets the dates itself, whatever the sender sends', async () => {
+    const started = Date.now()
+    const made = await h.invite(ann, { createdAt: '2001-01-01T00:00:00.000Z', updatedAt: '2001-01-01T00:00:00.000Z' })
+    const row = (await h.stored(made.id))!
+    expect(new Date(row.createdAt).getTime()).toBeGreaterThanOrEqual(started - 1000)
+    expect(new Date(row.updatedAt).getTime()).toBeGreaterThanOrEqual(started - 1000)
+    const rest = await h.call('/invitations', { body: { email: 'kim@example.com', offers: [{ kind: 'member' }], createdAt: '2001-01-01T00:00:00.000Z' }, token: await h.login('ann@example.com') })
+    expect(rest.status).toBe(201)
+    expect(new Date(rest.json.doc.createdAt).getTime()).toBeGreaterThanOrEqual(started - 1000)
+  })
+})
+
+describe('sends to one address at the same moment', () => {
+  it('end with one live invitation and one email, over Local and REST, four rounds', async () => {
+    const token = await h.login('ann@example.com')
+    const seen: number[] = []
+    for (let round = 0; round < 4; round++) {
+      const email = `race${round}@example.com`
+      const tries = await Promise.all(
+        Array.from({ length: 8 }, (_, i) =>
+          i % 2 === 0
+            ? h.refused(h.invite(ann, { email })).then((e) => (e === null ? 201 : (e.status ?? 500)))
+            : h.call('/invitations', { body: { email, offers: [{ kind: 'member' }] }, token }).then((res) => res.status),
+        ),
+      )
+      expect(tries.filter((s) => s === 201)).toHaveLength(1)
+      expect(tries.filter((s) => s >= 400)).toHaveLength(7)
+      seen.push(...tries)
+      const rows = (await h.payload.find({ collection: 'invitations' as never, where: { email: { equals: email } }, overrideAccess: true, pagination: false })).docs
+      expect(rows).toHaveLength(1)
+      expect(h.sent.filter((s) => s.to === email)).toHaveLength(1)
+    }
+  })
+
+  it('lets the sender send again once the first has run out of time, been withdrawn or been answered', async () => {
+    const first = await h.invite(ann, { email: 'eve@example.com' })
+    await h.payload.db.updateOne({ collection: 'invitations' as never, id: first.id, data: { expires: new Date(Date.now() - 1000).toISOString() } })
+    const second = await h.invite(ann, { email: 'eve@example.com' })
+    await h.payload.update({ collection: 'invitations' as never, id: second.id, data: { status: 'withdrawn' } as never, user: h.as(ann), overrideAccess: false })
+    await h.invite(ann, { email: 'eve@example.com' })
+    const { answerOffer } = await import('../src/index.js')
+    expect(await answerOffer(await h.gqlReq(), { token: h.sent[2]!.token, accept: [] })).toMatchObject({ ok: true })
+    await h.invite(ann, { email: 'eve@example.com' })
+    expect(h.sent).toHaveLength(4)
+    const keys = (await h.raw('invitations')).map((row) => (JSON.parse(row) as { liveKey: string }).liveKey)
+    expect(new Set(keys).size).toBe(4)
+    expect(keys.filter((k) => k.startsWith('live:'))).toHaveLength(1)
+  })
+
+  it('never returns the internal key', async () => {
+    const made = await h.invite(ann, {})
+    expect(JSON.stringify(made)).not.toMatch(/liveKey/)
+    const rest = await h.call(`/invitations/${made.id}`, { method: 'GET', token: await h.login('ann@example.com') })
+    expect(rest.status).toBe(200)
+    expect(rest.text).not.toMatch(/liveKey|live:/)
+  })
+})
+
+describe('the email and the transaction', () => {
+  const inTransaction = async () => {
+    const r = await createLocalReq({ user: h.as(ann) }, h.payload)
+    await initTransaction(r)
+    return r
+  }
+
+  it('sends nothing for a save the host rolls back, and stores nothing', async () => {
+    const r = await inTransaction()
+    const made = await h.invite(ann, { email: 'eve@example.com' }, { req: r })
+    expect(made.status).toBe('pending')
+    expect(h.sent).toHaveLength(0)
+    await killTransaction(r)
+    expect(h.sent).toHaveLength(0)
+    expect(await h.stored(made.id)).toBeNull()
+    expect(h.events.map((e) => e.type)).toEqual(['created'])
+    // Nothing is left waiting for that transaction.
+    expect(((h.payload.config.custom as Record<string, any>).invitations.afterCommit.waiting as Map<string, unknown>).size).toBe(0)
+  })
+
+  it('sends once the host commits, and then records it', async () => {
+    const r = await inTransaction()
+    const made = await h.invite(ann, { email: 'eve@example.com' }, { req: r })
+    expect(h.sent).toHaveLength(0)
+    await commitTransaction(r)
+    expect(h.sent.map((s) => s.to)).toEqual(['eve@example.com'])
+    const row = (await h.stored(made.id))!
+    expect(row.history.map((x: { what: string }) => x.what)).toEqual(['created', 'sent'])
+    expect(h.events.map((e) => e.type)).toEqual(['created', 'sent'])
+    expect(await (await import('../src/index.js')).lookupOffer(await h.gqlReq(), h.sent[0]!.token)).toMatchObject({ ok: true })
+  })
+
+  it('keeps the plain token off the request', async () => {
+    const r = await createLocalReq({ user: h.as(ann) }, h.payload)
+    await h.invite(ann, { email: 'eve@example.com' }, { req: r })
+    const token = h.sent[0]!.token
+    expect(Object.keys(r.context)).not.toContain('invitationTokens')
+    const seen = new Set<unknown>()
+    const holds = (value: unknown, depth = 0): boolean => {
+      if (typeof value === 'string') return value.includes(token)
+      if (!value || typeof value !== 'object' || depth > 4 || seen.has(value)) return false
+      seen.add(value)
+      if (value instanceof Map) return [...value.entries()].some(([k, v]) => holds(k, depth + 1) || holds(v, depth + 1))
+      return Object.values(value).some((v) => holds(v, depth + 1))
+    }
+    expect(holds(r.context)).toBe(false)
+    // A send that is refused after the token was made leaves nothing on the request either.
+    const again = await createLocalReq({ user: h.as(ann) }, h.payload)
+    again.context.marker = true
+    await h.refused(h.invite(ann, { email: 'eve@example.com' }, { req: again }))
+    expect(Object.keys(again.context)).toEqual(['marker'])
+  })
+})
+
+describe('the API surface', () => {
+  it('keeps the internal keys out of every GraphQL type', () => {
+    const { schema } = configToSchema(h.payload.config)
+    const printed = printSchema(schema)
+    expect(printed).toMatch(/type Invitation \{/)
+    expect(printed).not.toMatch(/tokenHash|liveKey/)
+    // A host's own extra queries still work.
+    expect(Object.keys(schema.getQueryType()!.getFields())).toContain('Invitations')
+  })
+
+  it('refuses a map filter with a 400 where it used to fail with a 500', async () => {
+    await h.invite(ann, {})
+    const token = await h.login('ann@example.com')
+    for (const query of ['where[status][near]=10,20', 'where[email][within]=x', 'where[or][0][status][intersects]=x', 'where[and][0][or][0][expires][near]=1,2,3']) {
+      const res = await h.call(`/invitations?${query}`, { method: 'GET', token })
+      expect(res.status).toBe(400)
+      expect(res.text).toMatch(/filter can’t be used/)
+    }
+    const local = await h.refused(h.payload.find({ collection: 'invitations' as never, where: { status: { near: '10,20' } } as never, user: h.as(ann), overrideAccess: false }))
+    expect(local?.status).toBe(400)
+    // An ordinary filter still works.
+    const ok = await h.call('/invitations?where[status][equals]=pending', { method: 'GET', token })
+    expect(ok.status).toBe(200)
+    expect(ok.json.docs).toHaveLength(1)
+  })
+})
+
 describe('setup mistakes', () => {
-  const base = { offers: [{ value: 'member', label: 'Member' }], grant: () => undefined, send: () => undefined, linkUrl: 'https://x.example/i' }
+  const base = { offers: [{ value: 'member', label: 'Member' }], grant: () => undefined, send: () => undefined, linkUrl: 'https://x.example/i', limits: { proxies: 1 } }
   const build = (o: Record<string, unknown>) => () => invitations({ ...base, ...o } as never)({ collections: [] } as never)
   it('refuses to start without what it needs', () => {
     expect(build({})).not.toThrow()
@@ -390,5 +701,19 @@ describe('setup mistakes', () => {
     expect(build({ linkUrl: undefined })).toThrow(/linkUrl/)
     expect(build({ linkDays: 0 })).toThrow(/linkDays/)
     expect(build({ linkDays: Number.NaN })).toThrow(/linkDays/)
+  })
+
+  it('takes only true or false for `enabled`', () => {
+    for (const ok of [true, false, undefined]) expect(build({ enabled: ok })).not.toThrow()
+    for (const bad of ['false', 'true', 0, 1, null, {}, []]) expect(build({ enabled: bad })).toThrow(/enabled/)
+  })
+
+  it('refuses to start until the host says where a caller’s address comes from, and reads no header by default', () => {
+    expect(build({ limits: undefined })).toThrow(/network address/)
+    expect(build({ limits: {} })).toThrow(/network address/)
+    expect(build({ limits: { proxies: 0 } })).toThrow(/network address/)
+    expect(build({ limits: { addressOf: () => 'x' } })).not.toThrow()
+    expect(build({ limits: { proxies: 2 } })).not.toThrow()
+    for (const bad of [-1, 1.5, '1', Number.NaN, true]) expect(build({ limits: { proxies: bad } })).toThrow(/proxies/)
   })
 })

@@ -6,7 +6,7 @@ Status: **proposed, for the maintainers' review** (2026-11-29). First build 2026
 
 Invitations is being written as a general plugin so that the site this came from can later switch to it in place of its own invitation code. That site invites people by email and by codes handed over in person, and lets each person accept all, some or none of what is offered. This record describes the plugin. It leaves that site's own roles, records and rules out, and a host supplies its own through options.
 
-The owner's direction, 2026-11-28 (decisions): merge the site's features back into the plugins, then switch the site over. EXTANT APE owns the plugin and licenses it under MIT.
+Decided 2026-11-28: the site's features are merged back into the plugins, then the site switches over. EXTANT APE owns the plugin and licenses it under MIT.
 
 The standing rule for these plugins applies: each is its own agnostic plugin that works with the others and depends on none of them. Invitations imports no other plugin.
 

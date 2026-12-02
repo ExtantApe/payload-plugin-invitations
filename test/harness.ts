@@ -22,7 +22,7 @@ export async function startSite(over: Partial<InvitationsOptions> = {}) {
   const events: Omit<InvitationEvent, 'req'>[] = []
   const grants: { kind: string; user: string; invitation: string }[] = []
   const rules: {
-    canInvite?: (a: { req: PayloadRequest; data: Record<string, unknown> }) => unknown
+    canInvite?: (a: { req: PayloadRequest; data: Record<string, unknown>; operation: 'create' | 'withdraw' }) => unknown
     canManage?: (a: { req: PayloadRequest; doc: unknown }) => unknown
     send?: (a: { to: string }) => void
     grant?: (a: { kind: string }) => void
@@ -39,7 +39,12 @@ export async function startSite(over: Partial<InvitationsOptions> = {}) {
       db: mongooseAdapter({ url: mongo.getUri('invitations'), ensureIndexes: true }),
       collections: [
         { slug: 'users', auth: true, fields: [{ name: 'staff', type: 'checkbox' }, { name: 'nick', type: 'text' }] },
-        { slug: 'teams', fields: [{ name: 'name', type: 'text' }] },
+        {
+          slug: 'teams',
+          // Staff read every team. Anyone else signed in reads the ones that aren't hidden.
+          access: { read: ({ req }) => ((req.user as { staff?: boolean } | null)?.staff === true ? true : req.user ? { hidden: { not_equals: true } } : false) },
+          fields: [{ name: 'name', type: 'text' }, { name: 'hidden', type: 'checkbox' }],
+        },
       ],
       plugins: [
         invitations({
@@ -47,7 +52,7 @@ export async function startSite(over: Partial<InvitationsOptions> = {}) {
             { value: 'member', label: 'Member of the club' },
             { value: 'captain', label: 'Captain of a team', relationTo: ['teams'] },
           ],
-          canInvite: ({ req, data }) => (rules.canInvite ? rules.canInvite({ req, data }) : (req.user as { staff?: boolean } | null)?.staff === true) as boolean,
+          canInvite: ({ req, data, operation }) => (rules.canInvite ? rules.canInvite({ req, data, operation }) : (req.user as { staff?: boolean } | null)?.staff === true) as boolean,
           canManage: ({ req, doc }) => (rules.canManage ? rules.canManage({ req, doc }) : (req.user as { staff?: boolean } | null)?.staff === true) as boolean,
           canDelete: ({ req }) => (req.user as { staff?: boolean } | null)?.staff === true && deleteOn.value,
           linkUrl: 'https://club.example/invite',
@@ -66,6 +71,8 @@ export async function startSite(over: Partial<InvitationsOptions> = {}) {
           senderLabel: (u) => (u.nick as string | undefined) ?? undefined,
           isReadOnly: () => rules.readOnly === true,
           ...over,
+          // Tests that aren't about addresses all come from one made-up address. A test that is passes `proxies` or `addressOf`.
+          limits: over.limits?.proxies !== undefined || over.limits?.addressOf ? over.limits : { ...over.limits, addressOf: () => '198.51.100.200' },
         }),
       ],
     })

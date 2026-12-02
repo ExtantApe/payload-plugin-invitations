@@ -26,7 +26,7 @@ export type Invitation = {
 
 export type InvitationOffer = Invitation['offers'][number]
 
-export type InvitationEventType = 'created' | 'sent' | 'sendFailed' | 'withdrawn' | 'answered' | 'offerAccepted' | 'offerDeclined' | 'offerRefused' | 'limitHit'
+export type InvitationEventType = 'created' | 'sent' | 'sendFailed' | 'withdrawn' | 'answered' | 'offerAccepted' | 'offerDeclined' | 'limitHit'
 
 /** What `onEvent` receives. It never carries a token, a hash or free text. */
 export type InvitationEvent = {
@@ -37,7 +37,7 @@ export type InvitationEvent = {
   at: Date
   /** The offer kind, for the per-offer events. */
   offer?: string
-  /** A short code such as `grant-threw`, never free text. */
+  /** A short code such as `send-threw` or `no-address`, never free text. */
   reason?: string
   /** For `limitHit`: which limit. */
   limit?: LimitName
@@ -52,7 +52,7 @@ export type LimitRule = { max?: number; seconds?: number }
 export type Account = { id: string | number; [key: string]: unknown }
 
 export type InvitationsOptions = {
-  /** Turns the plugin on. Off keeps the collection and refuses every send and answer. Default true. */
+  /** Turns the plugin on. Off keeps the collection and refuses every send and answer. Default true. Only `true` or `false` is taken. */
   enabled?: boolean
   /** The collection's slug. Default `invitations`. */
   slug?: string
@@ -60,20 +60,28 @@ export type InvitationsOptions = {
   usersSlug?: string
   /** The kinds of thing an invitation can offer. */
   offers: OfferKind[]
-  /** Who may send this invitation. Only an exact `true` passes. With no function, nobody can. */
-  canInvite?: (args: { req: PayloadRequest; data: Record<string, unknown> }) => boolean | Promise<boolean>
-  /** Who may read and withdraw it. Only an exact `true` passes. With no function, nobody can. */
+  /**
+   * Who may send this invitation. Only an exact `true` passes. With no function, nobody can. `operation` is `create` for a
+   * send. It is `withdraw`, with the stored record as `data`, when the sender of a waiting invitation withdraws it. Only the
+   * sender is ever asked about a withdrawal.
+   */
+  canInvite?: (args: { req: PayloadRequest; data: Record<string, unknown>; operation: 'create' | 'withdraw' }) => boolean | Promise<boolean>
+  /** Who may read it, and withdraw it whoever sent it. Only an exact `true` passes. With no function, nobody can. */
   canManage?: (args: { req: PayloadRequest; doc: Invitation }) => boolean | Promise<boolean>
   /** Who may delete a record. Only an exact `true` passes. Default: nobody. */
   canDelete?: (args: { req: PayloadRequest; doc: Invitation }) => boolean | Promise<boolean>
   /**
-   * Whether the account may take these offers. Return `true` to allow. Return a string to refuse with that reason, shown to the
-   * person before anything is spent. Anything else refuses. With no function, every account may try, and `grant` decides.
+   * Whether the account may take these offers. Only an exact `true` allows. Anything else, or a throw, refuses with one plain
+   * message that is the same for every reason, so a refusal tells nobody why. A refusal spends nothing. With no function, every account may try, and `grant` decides.
    */
   canAccept?: (args: { req: PayloadRequest; invitation: Invitation; offers: InvitationOffer[]; user: Account }) => unknown
-  /** Gives one accepted offer to the account. Throwing refuses that offer and the others carry on. */
+  /**
+   * Gives one accepted offer to the account. Throwing refuses that offer and the others carry on. The person answering is told
+   * the offer was refused, with no reason. The plugin stores and reports only that the person accepted, so keep your own note
+   * of a refusal if you need one.
+   */
   grant: (args: { req: PayloadRequest; invitation: Invitation; offer: InvitationOffer; user: Account }) => void | Promise<void>
-  /** Emails the link. Called once, after the save. */
+  /** Emails the link. Called once, after the save is committed. A save that is rolled back sends nothing. */
   send: (args: { req: PayloadRequest; invitation: Invitation; url: string }) => void | Promise<void>
   /** The page where the person opens the invitation. A string gets `?token=<token>` added. A function builds the whole address. */
   linkUrl: string | ((token: string) => string)
@@ -92,7 +100,12 @@ export type InvitationsOptions = {
     send?: LimitRule
     /** Your own limiter. Only an exact `true` lets the try through. With it set, the plugin stores no counters. */
     allow?: (name: LimitName, key: string) => boolean | Promise<boolean>
-    /** The caller's network address. Default: the first `x-forwarded-for` entry, else `x-real-ip`. */
+    /**
+     * How many proxies you run in front of the site, each adding the address it saw to `x-forwarded-for`. The plugin reads the
+     * entry that many from the end, which is the one your outermost proxy wrote. Without it no header is read at all.
+     */
+    proxies?: number
+    /** The caller's network address, read your own way. Used in place of `proxies`. A try with no address is refused. */
     addressOf?: (req: PayloadRequest) => string | undefined
   }
   /** The key for hashing tokens. Default: Payload's own secret. Changing it ends every waiting link. */
@@ -112,4 +125,6 @@ export type Resolved = {
   options: InvitationsOptions
   linkSeconds: number
   builtInLimits: boolean
+  /** Work that waits for a transaction to commit, by transaction id. Filled only once the adapter's commit is watched. */
+  afterCommit: { watched: boolean; waiting: Map<string, (() => Promise<void>)[]> }
 }

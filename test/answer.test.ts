@@ -1,5 +1,5 @@
 import { configToSchema } from '@payloadcms/graphql'
-import { createLocalReq } from 'payload'
+import { commitTransaction, createLocalReq, initTransaction, killTransaction } from 'payload'
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 
 import { keyedHash, sameHash } from '../src/crypto.js'
@@ -188,7 +188,7 @@ describe('answering', () => {
     expect((await answerRest(token, [0])).status).toBe(200)
   })
 
-  it('lets canAccept stop an answer with a reason, before anything is spent', async () => {
+  it('gives one plain refusal when canAccept says no, whatever its reason and whoever asks, before anything is spent', async () => {
     const strict = await startSite({
       limits: { link: { max: 1000 } },
       canAccept: ({ offers }) => (offers.some((o) => o.kind === 'captain') ? 'Captains must be 18 or older.' : true),
@@ -197,16 +197,25 @@ describe('answering', () => {
     await strict.make('dan@example.com')
     await strict.invite(staff, { email: 'dan@example.com', offers: [{ kind: 'member' }, { kind: 'captain', target: { relationTo: 'teams', value: (await strict.payload.create({ collection: 'teams', data: {} as never })).id } }] })
     const token = strict.sent[0]!.token
-    const no = await strict.call('/invitations/answer', { body: { token, accept: [1] } })
-    expect(no.status).toBe(403)
-    expect(no.json).toMatchObject({ error: 'not-allowed', message: 'Captains must be 18 or older.' })
+    const plain = { error: 'not-allowed', message: 'This account can’t take these offers.' }
+    // Someone who holds the link and isn't signed in.
+    const held = await strict.call('/invitations/answer', { body: { token, accept: [1] } })
+    expect(held.status).toBe(403)
+    expect(held.json).toEqual(plain)
+    // The account itself, signed in, reads the very same thing.
+    const own = await strict.call('/invitations/answer', { body: { token, accept: [1] }, token: await strict.login('dan@example.com') })
+    expect(own.status).toBe(403)
+    expect(own.text).toBe(held.text)
+    expect(await answerOffer(await createLocalReq({}, strict.payload), { token, accept: [1] })).toMatchObject({ ok: false, status: 403, ...plain })
+    // The host's words are nowhere: no response, stored row or event.
+    expect(held.text + own.text + (await strict.raw('invitations')).join() + JSON.stringify(strict.events)).not.toMatch(/18|Captains/)
     expect(strict.grants).toHaveLength(0)
     expect((await strict.call('/invitations/offer', { body: { token } })).status).toBe(200)
     expect((await strict.call('/invitations/answer', { body: { token, accept: [0] } })).status).toBe(200)
     await strict.stop()
   })
 
-  it('treats anything but true or a reason from canAccept as a refusal', async () => {
+  it('treats anything but an exact true from canAccept as a refusal', async () => {
     for (const verdict of [false, 1, 'true-ish' as unknown, undefined, null]) {
       const s = await startSite({ limits: { link: { max: 1000 } }, canAccept: () => (verdict === 'true-ish' ? '' : verdict) })
       const staff = await s.make('s@example.com', { staff: true })
@@ -230,20 +239,61 @@ describe('answering', () => {
     await throws.stop()
   })
 
-  it('refuses only the offer whose grant throws, and the link stays spent', async () => {
+  it('refuses only the offer whose grant throws, tells the person answering, and the link stays spent', async () => {
     const made = await two()
     h.rules.grant = ({ kind }) => {
       if (kind === 'member') throw new Error('club is full')
     }
-    h.events.length = 0
     const res = await answerRest(h.sent[0]!.token, [0, 1])
     expect(res.status).toBe(200)
     expect(res.json.answers.map((a: { status: string }) => a.status)).toEqual(['refused', 'accepted'])
     expect(h.grants.map((g) => g.kind)).toEqual(['captain'])
     expect((await h.stored(made.id))!.status).toBe('answered')
-    expect(h.events.map((e) => `${e.type}:${e.reason ?? ''}`)).toEqual(['answered:', 'offerRefused:grant-threw', 'offerAccepted:'])
-    expect(JSON.stringify(h.events)).not.toMatch(/club is full/)
+    expect(res.text + JSON.stringify(h.events) + (await h.raw('invitations')).join()).not.toMatch(/club is full/)
     expect((await answerRest(h.sent[0]!.token, [0])).status).toBe(404)
+    // Someone who may invite, and isn't staff, has no way to read how the offers came out.
+    h.rules.canInvite = () => true
+    const benToken = await h.login('ben@example.com')
+    for (const body of [{}, { name: 'x' }, { status: 'withdrawn' }]) {
+      const peek = await h.call(`/invitations/${made.id}`, { method: 'PATCH', body, token: benToken })
+      expect(peek.status).toBe(403)
+      expect(peek.text).not.toMatch(/refused|accepted|dan@example/)
+    }
+  })
+
+  it('shows staff and the audit trail the same thing whether grant went through or threw', async () => {
+    // What staff can read and what onEvent receives, with the parts that differ by record taken out.
+    const view = async (id: unknown) => {
+      const doc = (await h.payload.findByID({ collection: 'invitations' as never, id: id as never, user: h.as(ann), overrideAccess: false, depth: 0 })) as unknown as Record<string, any>
+      return JSON.stringify({
+        status: doc.status,
+        answers: doc.answers.map((a: { kind: string; status: string }) => [a.kind, a.status]),
+        history: doc.history.map((x: { what: string }) => x.what),
+        events: h.events.map((e) => [e.type, e.offer ?? null, e.reason ?? null]),
+      })
+    }
+    const granted = await two()
+    h.events.length = 0
+    expect((await answerRest(h.sent[0]!.token, [0, 1])).json.answers.map((a: { status: string }) => a.status)).toEqual(['accepted', 'accepted'])
+    const whenGranted = await view(granted.id)
+    await h.wipe()
+    const vetoed = await two()
+    h.rules.grant = () => {
+      throw new Error('under 13')
+    }
+    h.events.length = 0
+    expect((await answerRest(h.sent[0]!.token, [0, 1])).json.answers.map((a: { status: string }) => a.status)).toEqual(['refused', 'refused'])
+    expect(h.grants).toHaveLength(0)
+    expect(await view(vetoed.id)).toBe(whenGranted)
+    expect(whenGranted).not.toMatch(/refused|grant-threw|offerRefused/)
+    expect((await h.raw('invitations')).join()).not.toMatch(/refused|under 13/)
+    // Over REST and GraphQL too, staff read only what the person chose.
+    const rest = await h.call(`/invitations/${vetoed.id}`, { method: 'GET', token: await h.login('ann@example.com') })
+    expect(rest.status).toBe(200)
+    expect(rest.json.answers.map((a: { status: string }) => a.status)).toEqual(['accepted', 'accepted'])
+    expect(rest.text).not.toMatch(/refused/)
+    const { schema } = configToSchema(h.payload.config)
+    expect(JSON.stringify(schema.getType('Invitation_Answers_status')?.toConfig() ?? {})).not.toMatch(/refused/)
   })
 
   it('refuses a session the host says is read-only, and the link stays alive', async () => {
@@ -332,5 +382,47 @@ describe('the hash', () => {
     // Under Payload's own secret the same stored token hash is a different value, so a rotated secret ends every waiting link.
     expect(keyedHash(own.payload.secret, 'link', token)).not.toBe(keyedHash('a-different-secret', 'link', token))
     await own.stop()
+  })
+})
+
+describe('the answer and a host transaction', () => {
+  it('writes with the request, so an answer inside a transaction the host rolls back leaves the link alive', async () => {
+    const made = await two()
+    const token = h.sent[0]!.token
+    const r = await req()
+    await initTransaction(r)
+    expect(r.transactionID).toBeTruthy()
+    const inside = await answerOffer(r, { token, accept: [0, 1] })
+    expect(inside).toMatchObject({ ok: true })
+    await killTransaction(r)
+    const row = (await h.stored(made.id))!
+    expect(row.status).toBe('pending')
+    expect(row.answers ?? []).toHaveLength(0)
+    expect(row.history.map((x: { what: string }) => x.what)).toEqual(['created', 'sent'])
+    // The link still works, and a committed transaction keeps the answer.
+    const again = await req()
+    await initTransaction(again)
+    expect(await answerOffer(again, { token, accept: [0] })).toMatchObject({ ok: true })
+    await commitTransaction(again)
+    const kept = (await h.stored(made.id))!
+    expect(kept.status).toBe('answered')
+    expect(kept.answers.map((a: { status: string }) => a.status)).toEqual(['accepted', 'declined'])
+  })
+
+  it('looks the account up without a count query', async () => {
+    await two()
+    const original = h.payload.find
+    const seen: Record<string, unknown>[] = []
+    h.payload.find = ((args: Record<string, unknown>) => {
+      if (args.collection === 'users') seen.push(args)
+      return original.call(h.payload, args as never)
+    }) as never
+    try {
+      expect((await answerRest(h.sent[0]!.token, [0])).status).toBe(200)
+    } finally {
+      h.payload.find = original
+    }
+    expect(seen).toHaveLength(1)
+    expect(seen[0]).toMatchObject({ pagination: false, limit: 1 })
   })
 })

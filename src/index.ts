@@ -9,6 +9,56 @@ export type { InviteResult, OfferAnswer } from './answer.js'
 
 const KEY = 'invitations'
 
+const INTERNAL = ['tokenHash', 'liveKey']
+
+/** Removes the internal fields from each GraphQL type Payload built for the collection. */
+function dropInternalFields(types: Record<string, unknown> | undefined): void {
+  type Lazy = { _fields?: unknown; ofType?: unknown }
+  for (const entry of Object.values(types ?? {})) {
+    let type = entry as Lazy | null
+    while (type && typeof type === 'object' && type.ofType) type = type.ofType as Lazy
+    if (!type || typeof type !== 'object' || type._fields === undefined) continue
+    const built = type._fields
+    type._fields = () => {
+      const fields = { ...((typeof built === 'function' ? built() : built) as Record<string, unknown>) }
+      for (const name of INTERNAL) delete fields[name]
+      return fields
+    }
+  }
+}
+
+/**
+ * Lets work wait for a transaction to commit. Payload has no hook for that, so the adapter's own commit and rollback are
+ * wrapped: after a commit the waiting work for that transaction runs, and after a rollback or a failed commit it is dropped.
+ */
+function watchCommits(payload: { db: unknown }, r: Resolved): void {
+  const db = payload.db as { commitTransaction?: (id: unknown) => Promise<void>; rollbackTransaction?: (id: unknown) => Promise<void> }
+  if (r.afterCommit.watched || typeof db.commitTransaction !== 'function' || typeof db.rollbackTransaction !== 'function') return
+  const commit = db.commitTransaction.bind(db)
+  const rollback = db.rollbackTransaction.bind(db)
+  const take = (id: unknown) => {
+    const work = r.afterCommit.waiting.get(String(id)) ?? []
+    r.afterCommit.waiting.delete(String(id))
+    return work
+  }
+  db.commitTransaction = async (incoming) => {
+    const id = await incoming
+    try {
+      await commit(id)
+    } catch (error) {
+      take(id)
+      throw error
+    }
+    for (const run of take(id)) await run().catch(() => undefined)
+  }
+  db.rollbackTransaction = async (incoming) => {
+    const id = await incoming
+    take(id)
+    await rollback(id)
+  }
+  r.afterCommit.watched = true
+}
+
 const resolvedOf = (req: PayloadRequest): Resolved => {
   const r = (req.payload.config.custom as Record<string, unknown> | undefined)?.[KEY] as Resolved | undefined
   if (!r) throw new Error('payload-plugin-invitations isn’t installed in this config')
@@ -39,6 +89,11 @@ export const invitations =
     if (typeof options.linkUrl !== 'string' && typeof options.linkUrl !== 'function') throw new Error('payload-plugin-invitations: pass `linkUrl`, the page where the person opens the invitation')
     const days = options.linkDays ?? 7
     if (typeof days !== 'number' || !Number.isFinite(days) || days <= 0) throw new Error('payload-plugin-invitations: `linkDays` must be a number above zero')
+    if (options.enabled !== undefined && typeof options.enabled !== 'boolean') throw new Error('payload-plugin-invitations: `enabled` must be true or false')
+    const proxies = options.limits?.proxies
+    if (proxies !== undefined && (typeof proxies !== 'number' || !Number.isInteger(proxies) || proxies < 0)) throw new Error('payload-plugin-invitations: `limits.proxies` must be a whole number, zero or more')
+    if (typeof options.limits?.addressOf !== 'function' && !(typeof proxies === 'number' && proxies >= 1))
+      throw new Error('payload-plugin-invitations: say where a caller’s network address comes from. Pass `limits.proxies`, the number of proxies you run in front of the site, or `limits.addressOf`')
     const resolved: Resolved = {
       slug,
       limitsSlug: `${slug}-limits`,
@@ -46,18 +101,34 @@ export const invitations =
       options,
       linkSeconds: Math.round(days * 86400),
       builtInLimits: typeof options.limits?.allow !== 'function',
+      afterCommit: { watched: false, waiting: new Map() },
     }
     const before = config.onInit
+    const graphQL = config.graphQL
     return {
       ...config,
       custom: { ...config.custom, [KEY]: resolved },
+      graphQL: {
+        ...graphQL,
+        // Payload puts every field in the GraphQL types, hidden ones too. The two internal keys are taken out before the schema is built.
+        queries: (lib, context) => {
+          dropInternalFields((context as { collections?: Record<string, { graphQL?: Record<string, unknown> }> }).collections?.[slug]?.graphQL)
+          return typeof graphQL?.queries === 'function' ? graphQL.queries(lib, context) : {}
+        },
+      },
       onInit: async (payload) => {
         await before?.(payload)
+        watchCommits(payload, resolved)
+        type Models = { collections?: Record<string, { collection?: { createIndex?: (k: object, o: object) => Promise<unknown> } }> }
+        const models = (payload.db as unknown as Models).collections
+        // On MongoDB the unique rules are made sure of here, because the adapter may still be building its indexes when the
+        // first request arrives. One live invitation per sender and address, and one row per limiter slot, both rest on them.
+        await models?.[resolved.slug]?.collection?.createIndex?.({ liveKey: 1 }, { unique: true, sparse: true }).catch(() => undefined)
         if (!resolved.builtInLimits) return
-        // The counter's rows fall away on their own. The limit counts only live rows, so this index is housekeeping and a
-        // database without it still limits correctly.
-        const model = (payload.db as unknown as { collections?: Record<string, { collection?: { createIndex?: (k: object, o: object) => Promise<unknown> } }> }).collections?.[resolved.limitsSlug]
-        await model?.collection?.createIndex?.({ expiresAt: 1 }, { expireAfterSeconds: 0, name: 'expiresAt_ttl' }).catch(() => undefined)
+        await models?.[resolved.limitsSlug]?.collection?.createIndex?.({ slot: 1 }, { unique: true }).catch(() => undefined)
+        // The counter's rows fall away on their own. The limiter clears a key's spent rows before it reads them, so this index
+        // is housekeeping and a database without it still limits correctly.
+        await models?.[resolved.limitsSlug]?.collection?.createIndex?.({ expiresAt: 1 }, { expireAfterSeconds: 0, name: 'expiresAt_ttl' }).catch(() => undefined)
       },
       collections: [...(config.collections ?? []), invitationsCollection(resolved), ...(resolved.builtInLimits ? [limitsCollection(resolved)] : [])],
     }

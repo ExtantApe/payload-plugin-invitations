@@ -1,7 +1,7 @@
 import type { Endpoint, PayloadRequest } from 'payload'
 
 import { keyedHash, sameHash } from './crypto.js'
-import { addressOf, allowTry, emit, idOf, isReadOnly, secretOf, toInvitation } from './support.js'
+import { addressOf, allowTry, closedKey, emit, exactlyTrue, idOf, isReadOnly, secretOf, toInvitation } from './support.js'
 import type { Account, Invitation, Resolved } from './types.js'
 
 /**
@@ -26,18 +26,26 @@ async function findLive(req: PayloadRequest, r: Resolved, token: unknown): Promi
   return { raw, hash }
 }
 
-async function limited(req: PayloadRequest, r: Resolved): Promise<boolean> {
-  if (await allowTry(req, r, 'link', addressOf(req, r))) return false
-  await emit(req, r, { type: 'limitHit', invitation: null, limit: 'link', reason: 'limit' })
-  return true
-}
-
+const NOT_ALLOWED = 'This account can’t take these offers.'
 const TOO_MANY = 'Too many tries from this address. Try again later.'
+const NO_ADDRESS = 'This request carries no network address the site can count, so it was refused.'
+
+/**
+ * The refusal for a try the link limit doesn't let through, or null. A try with no address to count is refused by itself.
+ * It shares a bucket with nobody, so it can't use up anyone else's tries.
+ */
+async function limited(req: PayloadRequest, r: Resolved): Promise<InviteResult<never> | null> {
+  const address = addressOf(req, r)
+  if (address !== null && (await allowTry(req, r, 'link', address))) return null
+  await emit(req, r, { type: 'limitHit', invitation: null, limit: 'link', reason: address === null ? 'no-address' : 'limit' })
+  return fail(429, 'rate-limited', address === null ? NO_ADDRESS : TOO_MANY)
+}
 
 /** What the person sees before they decide. Reading spends nothing. */
 export async function lookupInvitation(req: PayloadRequest, r: Resolved, token: unknown): Promise<InviteResult<{ offer: { name: string | null; note: string | null; from: string | null; expires: string; offers: { index: number; kind: string; label: string; target: unknown }[] } }>> {
   try {
-    if (await limited(req, r)) return fail(429, 'rate-limited', TOO_MANY)
+    const over = await limited(req, r)
+    if (over) return over
     const live = await findLive(req, r, token)
     if (!live) return INVALID as never
     const { raw } = live
@@ -59,12 +67,14 @@ export type OfferAnswer = { index: number; kind: string; status: 'accepted' | 'd
 /**
  * The person's answer. `accept` lists the offers they take, by position in the list the offer page showed. An empty list
  * declines everything. The link is spent in one conditional write that matches the record's status and current hash, so of
- * two answers at the same moment only one wins and the other reads `invalid`.
+ * two answers at the same moment only one wins and the other reads `invalid`. Every write carries the request, so an answer
+ * made inside a transaction the host opened is undone with it.
  */
 export async function answerInvitation(req: PayloadRequest, r: Resolved, input: { token?: unknown; accept?: unknown }): Promise<InviteResult<{ answers: OfferAnswer[] }>> {
   try {
     if (isReadOnly(req, r)) return fail(403, 'read-only', 'This session is read-only, so nothing was changed.')
-    if (await limited(req, r)) return fail(429, 'rate-limited', TOO_MANY)
+    const over = await limited(req, r)
+    if (over) return over
     const live = await findLive(req, r, input.token)
     if (!live) return INVALID as never
     const { raw, hash } = live
@@ -77,7 +87,7 @@ export async function answerInvitation(req: PayloadRequest, r: Resolved, input: 
     const chosen = new Set<number>(accept as number[])
 
     // The account is the one that owns the invited address, because opening the link shows the person holds the mailbox.
-    const found = await req.payload.find({ collection: r.usersSlug as never, where: { email: { equals: String(raw.email).toLowerCase() } }, limit: 1, depth: 0, overrideAccess: true, req })
+    const found = await req.payload.find({ collection: r.usersSlug as never, where: { email: { equals: String(raw.email).toLowerCase() } }, limit: 1, pagination: false, depth: 0, overrideAccess: true, req })
     const account = (found.docs[0] as unknown as Account | undefined) ?? null
     const signedIn = req.user as { id?: unknown; collection?: string } | null
     if (signedIn && (!account || signedIn.collection !== r.usersSlug || String(signedIn.id) !== String(account.id)))
@@ -86,53 +96,53 @@ export async function answerInvitation(req: PayloadRequest, r: Resolved, input: 
     if (account && idOf(raw.invitedBy) !== null && String(idOf(raw.invitedBy)) === String(account.id)) return INVALID as never
 
     if (chosen.size > 0 && r.options.canAccept) {
-      let verdict: unknown
-      try {
-        verdict = await r.options.canAccept({ req, invitation, offers: offers.filter((_, i) => chosen.has(i)), user: account! })
-      } catch {
-        verdict = false
-      }
-      if (verdict !== true) return fail(403, 'not-allowed', typeof verdict === 'string' && verdict !== '' ? verdict : 'This account can’t take these offers.')
+      // One refusal, whatever the host's reason. Only an exact `true` passes, and nothing the host returned is passed on.
+      if (!(await exactlyTrue(() => r.options.canAccept!({ req, invitation, offers: offers.filter((_, i) => chosen.has(i)), user: account! })))) return fail(403, 'not-allowed', NOT_ALLOWED)
     }
 
-    // Spend the link. Nothing before this point changed anything, so a refusal above leaves the link alive.
+    // Spend the link, and record the person's answer, in one conditional write. Nothing before this point changed anything, so
+    // a refusal above leaves the link alive. The record holds what the person chose. What `grant` then does is the host's to
+    // know, so neither the record nor an event says whether a grant went through.
     const now = new Date()
-    const history = [...((raw.history as { at: string; what: string }[]) ?? []), { at: now.toISOString(), what: 'answered' }]
+    const at = now.toISOString()
+    const choices = offers.map((offer, index) => ({ index, offer, took: chosen.has(index) }))
+    const history = [
+      ...((raw.history as { at: string; what: string }[]) ?? []),
+      { at, what: 'answered' },
+      ...choices.map((c) => ({ at, what: `offer ${c.took ? 'accepted' : 'declined'}: ${c.offer.kind}` })),
+    ]
     const won = await req.payload.db.updateOne({
       collection: r.slug as never,
-      where: { and: [{ id: { equals: raw.id } }, { status: { equals: 'pending' } }, { tokenHash: { equals: hash } }, { expires: { greater_than: now.toISOString() } }] },
-      data: { status: 'answered', tokenHash: null, answeredAt: now.toISOString(), user: account?.id ?? null, history },
+      where: { and: [{ id: { equals: raw.id } }, { status: { equals: 'pending' } }, { tokenHash: { equals: hash } }, { expires: { greater_than: at } }] },
+      data: {
+        status: 'answered',
+        tokenHash: null,
+        liveKey: closedKey(raw.id),
+        answeredAt: at,
+        user: account?.id ?? null,
+        answers: choices.map((c) => ({ kind: c.offer.kind, target: c.offer.target ?? null, status: c.took ? 'accepted' : 'declined', at })),
+        history,
+      },
+      req,
     })
     if (!won) return INVALID as never
     await emit(req, r, { type: 'answered', invitation: raw.id as string, actor: account?.id ?? null })
 
     const answers: OfferAnswer[] = []
-    for (const [index, offer] of offers.entries()) {
-      if (!chosen.has(index)) {
+    for (const { index, offer, took } of choices) {
+      await emit(req, r, { type: took ? 'offerAccepted' : 'offerDeclined', invitation: raw.id as string, actor: account?.id ?? null, offer: offer.kind })
+      if (!took) {
         answers.push({ index, kind: offer.kind, status: 'declined' })
-        await emit(req, r, { type: 'offerDeclined', invitation: raw.id as string, actor: account?.id ?? null, offer: offer.kind })
         continue
       }
       try {
         await r.options.grant({ req, invitation, offer, user: account! })
         answers.push({ index, kind: offer.kind, status: 'accepted' })
-        await emit(req, r, { type: 'offerAccepted', invitation: raw.id as string, actor: account?.id ?? null, offer: offer.kind })
       } catch {
+        // Told to the person answering, with no reason, and to nobody else.
         answers.push({ index, kind: offer.kind, status: 'refused' })
-        await emit(req, r, { type: 'offerRefused', invitation: raw.id as string, actor: account?.id ?? null, offer: offer.kind, reason: 'grant-threw' })
       }
     }
-    // A second write records the result per offer. If it fails the link stays spent and the grants stand.
-    await req.payload.db
-      .updateOne({
-        collection: r.slug as never,
-        id: raw.id as never,
-        data: {
-          answers: answers.map((a) => ({ kind: a.kind, target: offers[a.index]?.target ?? null, status: a.status, at: new Date().toISOString() })),
-          history: [...history, ...answers.map((a) => ({ at: new Date().toISOString(), what: `offer ${a.status}: ${a.kind}` }))],
-        },
-      })
-      .catch(() => req.payload.logger.error('payload-plugin-invitations: the answer was applied but its record could not be saved'))
     return { ok: true, answers }
   } catch {
     return INVALID as never
