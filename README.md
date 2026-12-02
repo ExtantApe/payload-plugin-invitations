@@ -27,7 +27,7 @@ Access passes only on an exact `true` from your functions. A function that throw
 npm install @extantape/payload-plugin-invitations
 ```
 
-For Payload 3 (`^3.80.0`) on Node 22 or later. The built-in limit counter is a normal Payload collection with a unique field, and the invitations collection has one unique field too. Both rules need their unique index in the database, so run your migrations on a SQL adapter. On MongoDB the plugin makes sure of the two indexes at startup, and adds a third so old counter rows clear themselves.
+For Payload 3 (`^3.80.0`) on Node 22 or later. The built-in limit counter is a normal Payload collection with a unique field, and the invitations collection has one unique field too. Both rules need their unique index in the database. On a SQL adapter that means a migration for the two unique fields, the limiter's `slot` and the invitation's `liveKey`. Nobody has written or run one yet, so on anything other than MongoDB those two rules are not enforced and the plugin is untested there. On MongoDB the plugin makes sure of the two indexes at startup, and adds a third so old counter rows clear themselves.
 
 ```ts
 import { invitations } from '@extantape/payload-plugin-invitations'
@@ -59,7 +59,7 @@ export default buildConfig({
 | Option | What it sets | Default |
 |---|---|---|
 | `offers` | The kinds of thing an invitation can offer: `value`, `label`, and an optional `relationTo` list of collections the target comes from. With `relationTo`, every offer of that kind needs a target. | required |
-| `grant({ req, invitation, offer, user })` | Your code that gives one accepted offer to the account. Throwing refuses that offer and the others carry on. The person answering is told it was refused, with no reason. The record and the events say only that the person accepted, so keep your own note of a refusal if you need one. | required |
+| `grant({ req, invitation, offer, user })` | Your code that gives one accepted offer to the account. Throwing leaves that offer ungiven and the others carry on. The person answering sees `accepted`, the same as when it goes through, and the record and the events say the same, so nobody can tell from the plugin that a grant threw. Keep your own note of a refusal inside `grant`, and show the person what they hold from your own data. | required |
 | `send({ req, invitation, url })` | Your code that emails the link. Called once, after the save is committed, so a save that is rolled back sends nothing. If it throws, the invitation stays waiting and the history says so. | required |
 | `linkUrl` | The page where the person opens the invitation. A string gets `?token=<token>` added. A function gets the token and returns the whole address. | required |
 | `canInvite({ req, data, operation })` | Who may send this invitation. Only an exact `true` passes. `operation` is `create` for a send. When the sender of a waiting invitation withdraws it, the function is asked again with `operation: 'withdraw'` and the stored record as `data`. Nobody else is asked about a withdrawal. | nobody |
@@ -91,7 +91,7 @@ A request with no address, because the header is missing, shorter than `proxies`
 Both are `POST` and take the token in the body, never in the address. Both are open to signed-out callers and limited per address.
 
 - `POST /api/invitations/offer` with `{ "token": "..." }` returns what is offered: `name`, `note`, `from`, `expires` and an `offers` list with an `index`, `kind`, `label` and `target`. It spends nothing.
-- `POST /api/invitations/answer` with `{ "token": "...", "accept": [0, 2] }` takes the offers at those positions. An empty list declines everything and needs no account. It returns the result for each offer: `accepted`, `declined` or `refused`.
+- `POST /api/invitations/answer` with `{ "token": "...", "accept": [0, 2] }` takes the offers at those positions. An empty list declines everything and needs no account. It returns the result for each offer: `accepted` or `declined`, which is what the person chose. It says nothing about whether `grant` went through.
 
 The answer goes to the account that owns the invited address, because opening the link shows the person holds the mailbox. A person signed in as someone else is told to sign out. An address with no account is told to sign up first, and the link stays alive. The plugin never creates an account.
 
@@ -103,7 +103,7 @@ The same two functions are exported for server code: `lookupOffer(req, token)` a
 - Two different senders can each have a waiting invitation to the same address. A sender is told about a waiting invitation only if they sent it or `canManage` lets them read it. Telling them about anyone else's would show who has been invited.
 - A duplicate send, and a send whose target can't be found, each cost one of the sender's tries. A target is looked up under the sender's own read access, so a target they can't read and a target that doesn't exist get the same answer.
 - The answer's writes carry the request. If your code opened a transaction on it, they join that transaction and are undone with it. The limit counters are written outside it on purpose, so a try stays counted. The plugin does not check at startup that the database supports transactions.
-- The answer is one write: it spends the link and records what the person chose for each offer. Then `grant` runs for each accepted offer. Whether a grant went through is told to the person answering and to nobody else. It isn't stored, it isn't in the history and no event carries it, so staff reading a record can't tell a refused grant from a given one.
+- The answer is one write: it spends the link and records what the person chose for each offer. Then `grant` runs for each accepted offer. Whether a grant went through is told to nobody. It isn't stored, it isn't in the history, no event carries it and the reply to the person is the same either way, so only the host's own code can tell a refused grant from a given one. The link stays spent.
 - The email is sent after the save commits. To know when that is, the plugin wraps the database adapter's `commitTransaction` and `rollbackTransaction` at startup. The `sent` history line is written after the email, so the record a save returns shows only `created`.
 - The internal `tokenHash` and `liveKey` fields are taken out of the GraphQL types by editing the types Payload built, which leans on how `graphql` keeps a type's fields. A test fails if a new version changes that. Their values are refused by field access either way.
 - A list read by staff runs `canManage` on every record, so it suits the hundreds or low thousands of records an invitation list holds.

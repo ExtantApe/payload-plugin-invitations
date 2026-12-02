@@ -208,7 +208,7 @@ describe('answering', () => {
     expect(own.text).toBe(held.text)
     expect(await answerOffer(await createLocalReq({}, strict.payload), { token, accept: [1] })).toMatchObject({ ok: false, status: 403, ...plain })
     // The host's words are nowhere: no response, stored row or event.
-    expect(held.text + own.text + (await strict.raw('invitations')).join() + JSON.stringify(strict.events)).not.toMatch(/18|Captains/)
+    expect(held.text + own.text + (await strict.raw('invitations')).join() + JSON.stringify(strict.events)).not.toMatch(/\b18\b|Captains/)
     expect(strict.grants).toHaveLength(0)
     expect((await strict.call('/invitations/offer', { body: { token } })).status).toBe(200)
     expect((await strict.call('/invitations/answer', { body: { token, accept: [0] } })).status).toBe(200)
@@ -239,14 +239,15 @@ describe('answering', () => {
     await throws.stop()
   })
 
-  it('refuses only the offer whose grant throws, tells the person answering, and the link stays spent', async () => {
+  it('gives the person the same answer whether grant threw or not, and the link stays spent', async () => {
     const made = await two()
     h.rules.grant = ({ kind }) => {
       if (kind === 'member') throw new Error('club is full')
     }
     const res = await answerRest(h.sent[0]!.token, [0, 1])
     expect(res.status).toBe(200)
-    expect(res.json.answers.map((a: { status: string }) => a.status)).toEqual(['refused', 'accepted'])
+    expect(res.json.answers.map((a: { status: string }) => a.status)).toEqual(['accepted', 'accepted'])
+    expect(res.text).not.toMatch(/refused/)
     expect(h.grants.map((g) => g.kind)).toEqual(['captain'])
     expect((await h.stored(made.id))!.status).toBe('answered')
     expect(res.text + JSON.stringify(h.events) + (await h.raw('invitations')).join()).not.toMatch(/club is full/)
@@ -261,7 +262,7 @@ describe('answering', () => {
     }
   })
 
-  it('shows staff and the audit trail the same thing whether grant went through or threw', async () => {
+  it('shows the person, staff and the audit trail the same thing whether grant went through or threw', async () => {
     // What staff can read and what onEvent receives, with the parts that differ by record taken out.
     const view = async (id: unknown) => {
       const doc = (await h.payload.findByID({ collection: 'invitations' as never, id: id as never, user: h.as(ann), overrideAccess: false, depth: 0 })) as unknown as Record<string, any>
@@ -274,7 +275,8 @@ describe('answering', () => {
     }
     const granted = await two()
     h.events.length = 0
-    expect((await answerRest(h.sent[0]!.token, [0, 1])).json.answers.map((a: { status: string }) => a.status)).toEqual(['accepted', 'accepted'])
+    const grantedReply = await answerRest(h.sent[0]!.token, [0, 1])
+    expect(grantedReply.json.answers.map((a: { status: string }) => a.status)).toEqual(['accepted', 'accepted'])
     const whenGranted = await view(granted.id)
     await h.wipe()
     const vetoed = await two()
@@ -282,7 +284,12 @@ describe('answering', () => {
       throw new Error('under 13')
     }
     h.events.length = 0
-    expect((await answerRest(h.sent[0]!.token, [0, 1])).json.answers.map((a: { status: string }) => a.status)).toEqual(['refused', 'refused'])
+    const threwReply = await answerRest(h.sent[0]!.token, [0, 1])
+    expect(threwReply.json.answers.map((a: { status: string }) => a.status)).toEqual(['accepted', 'accepted'])
+    // The person's whole reply is the same, status code and body, and says nothing about access.
+    expect(threwReply.status).toBe(grantedReply.status)
+    expect(threwReply.text).toBe(grantedReply.text)
+    expect(threwReply.text).not.toMatch(/refused|under 13|fail|denied|couldn/i)
     expect(h.grants).toHaveLength(0)
     expect(await view(vetoed.id)).toBe(whenGranted)
     expect(whenGranted).not.toMatch(/refused|grant-threw|offerRefused/)

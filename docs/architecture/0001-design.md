@@ -23,7 +23,7 @@ An **invitation** is one record. It says who sent it, who it is for, what it off
 - **To what:** one or more **offers**. The host lists the kinds in `offers`, for example `member` or `captain`. Each kind has a label and may name the collections its target comes from, so an offer can be the captain's place on one team. The plugin stores the kind and the target. It knows nothing else about them.
 - **One waiting invitation per address and site.** A second one for the same address is refused until the first is answered, withdrawn or expired.
 
-The plugin never writes a role, a membership or a seat. When the person accepts, it calls the host's `grant({ req, invitation, offer, user })` once per accepted offer. If `grant` throws, that offer is recorded as refused and the others carry on.
+The plugin never writes a role, a membership or a seat. When the person accepts, it calls the host's `grant({ req, invitation, offer, user })` once per accepted offer. If `grant` throws, the others carry on. Nothing records or reports that it threw: the person, staff and the audit trail all read `accepted`, and the host keeps its own note of a refusal inside `grant`.
 
 ### Links and codes
 
@@ -65,7 +65,7 @@ Once saved, an invitation can only be withdrawn. Every other incoming key on an 
 3. The plugin works out the answer and asks the host, through `canAccept`, whether the account may take each offer. A problem the person can fix is reported before anything is spent, so the link stays alive.
 4. The plugin spends the link or code in one conditional write.
 5. For an address with no account, the host's `createAccount` makes one. With no such function, the answer is refused and the person is told to sign up first.
-6. The plugin calls `grant` for each accepted offer and records the result per offer: `accepted`, `declined` or `refused`.
+6. The plugin calls `grant` for each accepted offer and records what the person chose for each offer, `accepted` or `declined`. A `grant` that throws changes nothing in the record or the reply.
 7. The record becomes `answered`, with `answeredAt`, the account and a history line.
 
 Accepting nothing is a decline. A refusal after the link is spent leaves it spent.
@@ -101,7 +101,7 @@ Staff refusals carry a plain reason, since staff are signed in: not allowed to i
 
 The plugin calls `onEvent(event)` at each step, and keeps a short `history` on the record for staff. An event has a `type`, the invitation's id, the site, the acting account if there is one and the time. It never carries a token, a code or a hash, and a refusal carries a short reason code in place of free text.
 
-Event types: `created`, `sent`, `held`, `codeIssued`, `codeReissued`, `codeClaimed`, `answered`, `offerAccepted`, `offerDeclined`, `offerRefused`, `withdrawn`, `limitHit`.
+Event types: `created`, `sent`, `held`, `codeIssued`, `codeReissued`, `codeClaimed`, `answered`, `offerAccepted`, `offerDeclined`, `withdrawn`, `limitHit`.
 
 A failure inside `onEvent` is logged and does not undo the step. A host that needs the audit entry to be part of the same transaction uses the `req` on the event, which carries the transaction.
 
@@ -142,7 +142,7 @@ The slug is an option, so a site that had this built in can keep its stored coll
 | `invitedBy` | relationship to users | the server | staff |
 | `user` | relationship to users, the account that answered | the server | staff |
 | `answeredAt` | date | the server | staff |
-| `answers[]`: `kind`, `target`, `status`, `at` | array; `status` is `accepted`, `declined` or `refused` | the server | staff |
+| `answers[]`: `kind`, `target`, `status`, `at` | array; `status` is `accepted` or `declined`, the person's choice | the server | staff |
 | `codeIssuedAt` | date | the server | staff |
 | `codeClaimedAt` | date | the server | staff |
 | `held` | checkbox | the server | `canReadHeld` only |
