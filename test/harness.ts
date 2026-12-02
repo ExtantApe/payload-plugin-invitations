@@ -1,0 +1,156 @@
+import { mongooseAdapter } from '@payloadcms/db-mongodb'
+import { MongoMemoryReplSet } from 'mongodb-memory-server'
+import { buildConfig, createLocalReq, getPayload, handleEndpoints, type Payload, type PayloadRequest } from 'payload'
+
+import { invitations, type InvitationEvent, type InvitationsOptions } from '../src/index.js'
+
+/**
+ * A made-up site: users (staff may invite and manage), teams (an offer can be a place on a team) and the plugin, with
+ * host rules that tests can swap through `rules`. Everything lives in an in-memory MongoDB replica set that `stop` shuts down.
+ */
+export const PW = 'correct-horse-battery'
+let sites = 0
+
+export type U = { id: string | number; email?: string }
+export type Sent = { to: string; url: string; token: string }
+
+export type Site = Awaited<ReturnType<typeof startSite>>
+
+export async function startSite(over: Partial<InvitationsOptions> = {}) {
+  const mongo = await MongoMemoryReplSet.create({ replSet: { count: 1, storageEngine: 'wiredTiger' } })
+  const sent: Sent[] = []
+  const events: Omit<InvitationEvent, 'req'>[] = []
+  const grants: { kind: string; user: string; invitation: string }[] = []
+  const rules: {
+    canInvite?: (a: { req: PayloadRequest; data: Record<string, unknown> }) => unknown
+    canManage?: (a: { req: PayloadRequest; doc: unknown }) => unknown
+    send?: (a: { to: string }) => void
+    grant?: (a: { kind: string }) => void
+    onEvent?: () => void
+    readOnly?: boolean
+  } = {}
+  let payload: Payload | undefined
+  const key = `site-${++sites}`
+  try {
+    const config = await buildConfig({
+      secret: 'test-secret-not-for-production',
+      telemetry: false,
+      typescript: { autoGenerate: false },
+      db: mongooseAdapter({ url: mongo.getUri('invitations'), ensureIndexes: true }),
+      collections: [
+        { slug: 'users', auth: true, fields: [{ name: 'staff', type: 'checkbox' }, { name: 'nick', type: 'text' }] },
+        { slug: 'teams', fields: [{ name: 'name', type: 'text' }] },
+      ],
+      plugins: [
+        invitations({
+          offers: [
+            { value: 'member', label: 'Member of the club' },
+            { value: 'captain', label: 'Captain of a team', relationTo: ['teams'] },
+          ],
+          canInvite: ({ req, data }) => (rules.canInvite ? rules.canInvite({ req, data }) : (req.user as { staff?: boolean } | null)?.staff === true) as boolean,
+          canManage: ({ req, doc }) => (rules.canManage ? rules.canManage({ req, doc }) : (req.user as { staff?: boolean } | null)?.staff === true) as boolean,
+          canDelete: ({ req }) => (req.user as { staff?: boolean } | null)?.staff === true && deleteOn.value,
+          linkUrl: 'https://club.example/invite',
+          send: ({ invitation, url }) => {
+            rules.send?.({ to: invitation.email })
+            sent.push({ to: invitation.email, url, token: new URL(url).searchParams.get('token') ?? '' })
+          },
+          grant: ({ invitation, offer, user }) => {
+            rules.grant?.({ kind: offer.kind })
+            grants.push({ kind: offer.kind, user: String(user.id), invitation: String(invitation.id) })
+          },
+          onEvent: ({ req: _req, ...rest }) => {
+            events.push(rest)
+            rules.onEvent?.()
+          },
+          senderLabel: (u) => (u.nick as string | undefined) ?? undefined,
+          isReadOnly: () => rules.readOnly === true,
+          ...over,
+        }),
+      ],
+    })
+    payload = await getPayload({ config, key })
+  } catch (error) {
+    await mongo.stop()
+    throw error
+  }
+  const deleteOn = { value: false }
+  const p = payload
+  const as = (user: U) => ({ ...user, collection: 'users' }) as never
+  const make = (email: string, extra: Record<string, unknown> = {}) => p.create({ collection: 'users', data: { email, password: PW, ...extra } as never }) as unknown as Promise<U>
+  const refused = async (run: Promise<unknown>) => {
+    try {
+      await run
+      return null
+    } catch (e) {
+      return e as Error & { status?: number }
+    }
+  }
+  const invite = (user: U | null, data: Record<string, unknown>, extra: Record<string, unknown> = {}) =>
+    p.create({
+      collection: 'invitations' as never,
+      data: { email: 'new@example.com', offers: [{ kind: 'member' }], ...data } as never,
+      user: user ? as(user) : undefined,
+      overrideAccess: false,
+      ...extra,
+    }) as unknown as Promise<Record<string, any>>
+  const stored = async (id: unknown) => {
+    const model = (p.db as unknown as { collections: Record<string, { findById: (i: unknown) => { lean: () => Promise<Record<string, any> | null> } }> }).collections.invitations!
+    return model.findById(id).lean()
+  }
+  /** Every raw document in a collection, straight from the database, as text. */
+  const raw = async (slug: string) => {
+    const model = (p.db as unknown as { collections: Record<string, { find: (f: object) => { lean: () => Promise<unknown[]> } }> }).collections[slug]!
+    return (await model.find({}).lean()).map((d) => JSON.stringify(d))
+  }
+  const wipe = async () => {
+    const collections = (p.db as unknown as { collections: Record<string, { deleteMany: (f: object) => Promise<unknown> }> }).collections
+    for (const c of ['invitations', 'invitations-limits']) await collections[c]?.deleteMany({})
+    sent.length = 0
+    events.length = 0
+    grants.length = 0
+    for (const k of Object.keys(rules)) delete (rules as Record<string, unknown>)[k]
+    deleteOn.value = false
+  }
+  const login = async (email: string) => (await p.login({ collection: 'users', data: { email, password: PW } })).token as string
+  const call = async (path: string, init: { method?: string; token?: string; body?: unknown; headers?: Record<string, string> } = {}) => {
+    const res = await handleEndpoints({
+      config: p.config,
+      payloadInstanceCacheKey: key,
+      request: new Request(`http://localhost/api${path}`, {
+        method: init.method ?? 'POST',
+        headers: { 'content-type': 'application/json', ...(init.token ? { Authorization: `JWT ${init.token}` } : {}), ...(init.headers ?? {}) },
+        body: init.body === undefined ? undefined : JSON.stringify(init.body),
+      }),
+    })
+    const text = await res.text()
+    return { status: res.status, text, json: (() => { try { return JSON.parse(text) as Record<string, any> } catch { return {} as Record<string, any> } })() }
+  }
+  const gqlReq = async (user?: U) => {
+    const req = await createLocalReq({ user: user ? as(user) : undefined }, p)
+    req.payloadAPI = 'GraphQL'
+    return req
+  }
+  return {
+    payload: p,
+    sent,
+    events,
+    grants,
+    rules,
+    deleteOn,
+    as,
+    make,
+    refused,
+    invite,
+    stored,
+    raw,
+    wipe,
+    login,
+    call,
+    gqlReq,
+    stop: async () => {
+      await p.db?.destroy?.()
+      await mongo.stop()
+    },
+  }
+}
