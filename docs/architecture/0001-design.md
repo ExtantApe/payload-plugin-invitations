@@ -1,6 +1,6 @@
 # 0001: Invitations design record
 
-Status: **proposed, for the maintainers' review** (2026-11-29). Nothing here is built yet.
+Status: **proposed, for the maintainers' review** (2026-11-29). First build 2026-12-02 covers 0.1.0 plus the answer path, `onEvent` and the limiter. What differs is in `docs/decisions.md`. The rest is not built.
 
 ## Context
 
