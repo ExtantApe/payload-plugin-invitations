@@ -584,6 +584,40 @@ describe('sends to one address at the same moment', () => {
     }
   })
 
+  it.each([
+    ['Local API only', 'local'],
+    ['REST only', 'rest'],
+    ['Local and REST mixed', 'mixed'],
+  ] as const)('give every loser a 409 with the reason and keep one invitation, %s, six rounds', async (_name, route) => {
+    const token = await h.login('ann@example.com')
+    for (let round = 0; round < 6; round++) {
+      await h.wipe() // each round starts with a fresh send allowance: ten tries a round would pass the limit of 50 an hour
+      const email = `conflict-${route}-${round}@example.com`
+      const local = async () => {
+        const e = await h.refused(h.invite(ann, { email }))
+        return e === null ? { status: 201, text: '' } : { status: e.status ?? 500, text: e.message }
+      }
+      const rest = async () => {
+        const res = await h.call('/invitations', { body: { email, offers: [{ kind: 'member' }] }, token })
+        return { status: res.status, text: res.text }
+      }
+      const tries = await Promise.all(
+        Array.from({ length: 10 }, (_, i) => (route === 'local' ? local() : route === 'rest' ? rest() : i % 2 === 0 ? local() : rest())),
+      )
+      expect(tries.filter((t) => t.status === 201)).toHaveLength(1)
+      const losers = tries.filter((t) => t.status !== 201)
+      expect(losers).toHaveLength(9)
+      for (const loser of losers) {
+        expect(loser.status).toBe(409)
+        expect(loser.text).toContain('A waiting invitation already exists for this address')
+        expect(loser.text).not.toMatch(/Please retry|WriteConflict|Something went wrong/)
+      }
+      const rows = (await h.payload.find({ collection: 'invitations' as never, where: { email: { equals: email } }, overrideAccess: true, pagination: false })).docs
+      expect(rows).toHaveLength(1)
+      expect(h.sent.filter((s) => s.to === email)).toHaveLength(1)
+    }
+  })
+
   it('lets the sender send again once the first has run out of time, been withdrawn or been answered', async () => {
     const first = await h.invite(ann, { email: 'eve@example.com' })
     await h.payload.db.updateOne({ collection: 'invitations' as never, id: first.id, data: { expires: new Date(Date.now() - 1000).toISOString() } })

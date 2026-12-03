@@ -2,6 +2,7 @@ import type { Config, Plugin, PayloadRequest } from 'payload'
 
 import { answerInvitation, lookupInvitation, type InviteResult, type OfferAnswer } from './answer.js'
 import { invitationsCollection, limitsCollection } from './collection.js'
+import { ALREADY_WAITING, isTaken, isTransient, isWriteConflict, refuse } from './support.js'
 import type { InvitationsOptions, Resolved } from './types.js'
 
 export * from './types.js'
@@ -65,7 +66,31 @@ function watchCommits(payload: { db: unknown }, r: Resolved): void {
   r.afterCommit.watched = true
 }
 
-const resolvedOf = (req: PayloadRequest): Resolved => {
+const guarded = new WeakSet<object>()
+
+/**
+ * Two sends from one sender to one address at the same moment end with one saved record. The loser's insert fails in the
+ * database, either as a write conflict (MongoDB code 112, labeled as a transient transaction error) or on the unique
+ * `liveKey`. Both are turned into the refusal a later duplicate reads, a 409 with the same reason, for the Local API and REST alike.
+ */
+function watchSends(payload: { db: unknown }, r: Resolved): void {
+  const db = payload.db as { create?: (args: { collection?: unknown }) => Promise<unknown> }
+  if (typeof db.create !== 'function' || guarded.has(db)) return
+  const create = db.create.bind(db)
+  db.create = async (args) => {
+    try {
+      return await create(args)
+    } catch (error) {
+      if (args?.collection !== r.slug) throw error
+      const paths = ((error as { data?: { errors?: { path?: unknown }[] } }).data?.errors ?? []).map((e) => e.path)
+      if (isWriteConflict(error) || isTransient(error) || (isTaken(error) && paths.includes('liveKey'))) throw refuse(ALREADY_WAITING, 409)
+      throw error
+    }
+  }
+  guarded.add(db)
+}
+
+const resolvedOf =(req: PayloadRequest): Resolved => {
   const r = (req.payload.config.custom as Record<string, unknown> | undefined)?.[KEY] as Resolved | undefined
   if (!r) throw new Error('payload-plugin-invitations isn’t installed in this config')
   return r
@@ -136,6 +161,7 @@ export const invitations =
       onInit: async (payload) => {
         await before?.(payload)
         watchCommits(payload, resolved)
+        watchSends(payload, resolved)
         type Models = { collections?: Record<string, { collection?: { createIndex?: (k: object, o: object) => Promise<unknown> } }> }
         const models = (payload.db as unknown as Models).collections
         // On MongoDB the unique rules are made sure of here, because the adapter may still be building its indexes when the

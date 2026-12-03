@@ -2,6 +2,14 @@
 
 Kept by this repo's owning session, per `~/Code/CLAUDE.md`, "Test self-audits". Newest first.
 
+## 2026-12-02: the third review
+
+- Promises changed or added: every send that loses a same-moment race to one address reads a 409 with the duplicate's reason, whether it lost on the unique field or on a database write conflict, over REST and the Local API; the README states that `overrideAccess` skips `canDelete` and that a `canAccept` refusal leaves the invitation pending with no event.
+- Covered (106 tests, 3 added):
+  - `give every loser a 409 with the reason and keep one invitation` (added, one test each for Local API only, REST only and both mixed, six rounds of ten sends): exactly one 201, nine 409s that carry the reason and none of the database's wording, one stored row and one email. They failed on the previous head, where the conflict losers read a 500 or a raw database error.
+- Gaps added: the three tests above.
+- Gaps skipped (and why): the README's `canDelete` and `canAccept` lines are prose and the code didn't change (an existing test covers each refusal); a write conflict on a database other than MongoDB (only MongoDB runs here); a conflict while a stale record is released (it needs two sends holding the same expired record at once, and the same mapping is used as for the insert).
+
 ## 2026-12-02: the second review
 
 - Promises changed or added: the person who answered is told `refused` when `grant` throws, with no reason, and staff and the audit trail can't tell (this replaces the promise in the entry below that the reply is the same either way); a withdrawal never overwrites an answer and reads 409 when the answer got there first; the plugin refuses to start when a function option is given anything else; every test stops what it started and removes only the folder it recorded.

@@ -2,7 +2,7 @@ import type { CollectionAfterChangeHook, CollectionAfterReadHook, CollectionBefo
 
 import { keyedHash, newToken } from './crypto.js'
 import { answerEndpoint, offerEndpoint } from './answer.js'
-import { allowTry, closedKey, emit, exactlyTrue, idOf, isReadOnly, isTaken, isWriteConflict, refuse, secretOf, toInvitation, withdrawSeam } from './support.js'
+import { ALREADY_WAITING, allowTry, closedKey, emit, exactlyTrue, idOf, isReadOnly, isTaken, isTransient, isWriteConflict, refuse, secretOf, toInvitation, withdrawSeam } from './support.js'
 import type { Invitation, Resolved } from './types.js'
 
 /** The plain token on its way from the save to `send`, kept beside the request and never on it. */
@@ -17,7 +17,6 @@ const hasGeo = (where: unknown, depth = 0): boolean => {
 }
 
 const signedOut = () => refuse('Sign in to send an invitation.', 401)
-const ALREADY_WAITING = 'A waiting invitation already exists for this address. Withdraw it first, or wait for it to be answered or to expire.'
 const NO_LONGER_WAITING = 'This invitation stopped waiting before the withdrawal reached it, so it wasn’t withdrawn.'
 const ONLY_WITHDRAW = 'A sent invitation can only be withdrawn. Send `status: "withdrawn"` and nothing else changes.'
 
@@ -138,7 +137,13 @@ export function invitationsCollection(r: Resolved): CollectionConfig {
     const holder = (await req.payload.db.findOne({ collection: r.slug as never, where: { liveKey: { equals: liveKey } }, req })) as Record<string, unknown> | null
     if (holder) {
       if (isWaiting(holder, now)) throw refuse(ALREADY_WAITING, 409)
-      await req.payload.db.updateOne({ collection: r.slug as never, id: holder.id as never, data: { liveKey: closedKey(holder.id) }, req })
+      try {
+        await req.payload.db.updateOne({ collection: r.slug as never, id: holder.id as never, data: { liveKey: closedKey(holder.id) }, req })
+      } catch (error) {
+        // Another send released the same stale record at the same moment, and that send now holds the address.
+        if (isWriteConflict(error) || isTransient(error)) throw refuse(ALREADY_WAITING, 409)
+        throw error
+      }
     }
 
     const token = newToken()

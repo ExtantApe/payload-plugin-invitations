@@ -97,6 +97,22 @@ export const isTaken = (error: unknown) => (error as { name?: unknown } | null)?
 /** Test seam: runs between a withdrawal's read of the record and its write, so a test can hold a withdrawal at that point. */
 export const withdrawSeam: { beforeWrite?: () => Promise<void> } = {}
 
+export const ALREADY_WAITING = 'A waiting invitation already exists for this address. Withdraw it first, or wait for it to be answered or to expire.'
+
+/** MongoDB's retry label for a transaction that lost a write conflict. */
+export const isTransient = (error: unknown) => {
+  const e = error as { errorLabels?: unknown; hasErrorLabel?: unknown } | null
+  if (!e || typeof e !== 'object') return false
+  if (typeof e.hasErrorLabel === 'function') {
+    try {
+      if ((e.hasErrorLabel as (l: string) => boolean).call(e, 'TransientTransactionError')) return true
+    } catch {
+      /* fall through to the plain list */
+    }
+  }
+  return Array.isArray(e.errorLabels) && e.errorLabels.includes('TransientTransactionError')
+}
+
 /** A write that lost to another write on the same record inside a transaction, as MongoDB reports it. */
 export const isWriteConflict = (error: unknown) => {
   const e = error as { code?: unknown; codeName?: unknown } | null
