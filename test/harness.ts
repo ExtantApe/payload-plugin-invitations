@@ -4,7 +4,7 @@ import { join } from 'node:path'
 
 import { mongooseAdapter } from '@payloadcms/db-mongodb'
 import { MongoMemoryReplSet } from 'mongodb-memory-server'
-import { buildConfig, createLocalReq, getPayload, handleEndpoints, type Payload, type PayloadRequest } from 'payload'
+import { buildConfig, createLocalReq, getPayload, handleEndpoints, type Payload, type PayloadRequest, type Plugin } from 'payload'
 
 import { invitations, type InvitationEvent, type InvitationsOptions } from '../src/index.js'
 
@@ -22,8 +22,8 @@ export type Sent = { to: string; url: string; token: string }
 export type Site = Awaited<ReturnType<typeof startSite>>
 
 /** Starts a site, runs the test's work on it and stops it, whether the work passed or threw. */
-export async function withSite<T>(over: Partial<InvitationsOptions>, run: (site: Site) => Promise<T>): Promise<T> {
-  const site = await startSite(over)
+export async function withSite<T>(over: Partial<InvitationsOptions>, run: (site: Site) => Promise<T>, host: Host = {}): Promise<T> {
+  const site = await startSite(over, host)
   try {
     return await run(site)
   } finally {
@@ -31,17 +31,22 @@ export async function withSite<T>(over: Partial<InvitationsOptions>, run: (site:
   }
 }
 
-export async function startSite(over: Partial<InvitationsOptions> = {}) {
+/** How the made-up host is set up around the plugin: a database with transactions turned off, or more plugins on the same database. */
+export type Host = { transactions?: false; plugins?: Plugin[] }
+
+export async function startSite(over: Partial<InvitationsOptions> = {}, host: Host = {}) {
   const folder = await mkdtemp(join(tmpdir(), 'invitations-test-'))
   let mongo: MongoMemoryReplSet | undefined
   let payload: Payload | undefined
+  // The adapter is kept from the moment it is made, so a site that refuses to start still closes its connection.
+  let adapter: { destroy?: () => Promise<void> } | undefined
   let stopped = false
   /** Closes the connection, stops the database and removes the one folder recorded above. Each step runs even if the one before failed. */
   const stop = async () => {
     if (stopped) return
     stopped = true
     try {
-      await payload?.db?.destroy?.()
+      await (payload?.db ?? adapter)?.destroy?.()
     } finally {
       try {
         await mongo?.stop({ doCleanup: true, force: true })
@@ -65,11 +70,12 @@ export async function startSite(over: Partial<InvitationsOptions> = {}) {
   const key = `site-${++sites}`
   try {
     mongo = await MongoMemoryReplSet.create({ replSet: { count: 1, storageEngine: 'wiredTiger' }, instanceOpts: [{ dbPath: folder }] })
+    const db = mongooseAdapter({ url: mongo.getUri('invitations'), ensureIndexes: true, ...(host.transactions === false ? { transactionOptions: false as const } : {}) })
     const config = await buildConfig({
       secret: 'test-secret-not-for-production',
       telemetry: false,
       typescript: { autoGenerate: false },
-      db: mongooseAdapter({ url: mongo.getUri('invitations'), ensureIndexes: true }),
+      db: { ...db, init: (args) => (adapter = db.init(args)) as never },
       collections: [
         { slug: 'users', auth: true, fields: [{ name: 'staff', type: 'checkbox' }, { name: 'nick', type: 'text' }] },
         {
@@ -108,6 +114,7 @@ export async function startSite(over: Partial<InvitationsOptions> = {}) {
           // Tests that aren't about addresses all come from one made-up address. A test that is passes `proxies` or `addressOf`.
           limits: over.limits?.proxies !== undefined || over.limits?.addressOf ? over.limits : { ...over.limits, addressOf: () => '198.51.100.200' },
         }),
+        ...(host.plugins ?? []),
       ],
     })
     payload = await getPayload({ config, key })

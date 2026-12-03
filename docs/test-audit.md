@@ -2,6 +2,23 @@
 
 Kept by this repo's owning session, per `~/Code/CLAUDE.md`, "Test self-audits". Newest first.
 
+## 2026-12-03: databases without transactions, a narrower 409, two copies of the plugin
+
+- Promises changed or added: the site refuses to start on a database with no transactions unless `allowNoTransactions` is `true`; with it, a send emails once and records `sent` or `sendFailed`; only a write conflict or a unique-field clash reads as the 409 for a waiting invitation; every copy of the plugin on one database gets that 409.
+- Covered (120 tests, 14 added, all in `test/hosts.test.ts`):
+  - `refuses to start, and says how to turn transactions on or accept sending without them`: a site on an adapter with transactions off rejects at startup, and the message names the replica set and the option.
+  - `takes only true or false for allowNoTransactions`: six wrong values stop the build.
+  - `starts, and the database really has no transactions`: the site starts with the option, and the adapter answers null for a new transaction.
+  - `sends exactly one email for a send through the Local API, and records it` and `sends exactly one email for a send over REST, and records it`: one email, events `created` then `sent`, history `created` then `sent`, nothing left waiting for a commit, and the emailed link looks up as live.
+  - `keeps the invitation waiting when send throws, and records the failure, over the Local API and REST`: status `pending`, history `sending failed`, a `sendFailed` event with the reason code, no email, and the thrown message in no event.
+  - `ends same-moment sends to one address with one invitation and one email, four rounds`: 8 real parallel sends without transactions, one 201 and 409s with the reason.
+  - `gives every loser of a same-moment send a 409 with the reason` (one test per copy of the plugin, six rounds of ten real parallel sends through the Local API and REST): one 201, nine 409s, one row and one email.
+  - `keeps the two collections apart`: one sender invites one address through each copy.
+  - `that only carries the retry label is not called a waiting invitation` (one test per copy): the error reaches the Local API caller with its own code, REST reads 500 without the reason, no row, no email, no event, and the same send then goes through.
+  - `that is a lost write reads as the 409` (one test per copy): status and reason over the Local API and REST, and no row.
+- Gaps added: the 14 tests above. Nine fail on the previous head.
+- Gaps skipped (and why): a real change of primary (it needs a replica set with more than one member and a forced election, and the mapping only reads the error's code, which the made-up error exercises); a MongoDB that is not a replica set (the adapter turns transactions off the same way for it, and the suite's database is a replica set); a failure partway through a withdrawal without transactions (the README states the limit, and no promise is made); the exported `lookupOffer` and `answerOffer` on a site with two copies (not changed here); adapters other than MongoDB (none runs here).
+
 ## 2026-12-02: the third review
 
 - Promises changed or added: every send that loses a same-moment race to one address reads a 409 with the duplicate's reason, whether it lost on the unique field or on a database write conflict, over REST and the Local API; the README states that `overrideAccess` skips `canDelete` and that a `canAccept` refusal leaves the invitation pending with no event.

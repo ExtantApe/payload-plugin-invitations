@@ -108,6 +108,13 @@ export type InvitationsOptions = {
     /** The caller's network address, read your own way. Used in place of `proxies`. A try with no address is refused. */
     addressOf?: (req: PayloadRequest) => string | undefined
   }
+  /**
+   * Lets the site start on a database that has no transactions, such as a MongoDB that isn't a replica set, or an adapter
+   * with transactions turned off. Default false, and the site refuses to start there. With `true` the email goes out
+   * straight after the save, and a failure later in the same request undoes neither the save nor the email. Only `true`
+   * or `false` is taken.
+   */
+  allowNoTransactions?: boolean
   /** The key for hashing tokens. Default: Payload's own secret. Changing it ends every waiting link. */
   secret?: string
   overrides?: {

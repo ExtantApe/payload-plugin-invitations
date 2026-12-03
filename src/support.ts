@@ -99,21 +99,17 @@ export const withdrawSeam: { beforeWrite?: () => Promise<void> } = {}
 
 export const ALREADY_WAITING = 'A waiting invitation already exists for this address. Withdraw it first, or wait for it to be answered or to expire.'
 
-/** MongoDB's retry label for a transaction that lost a write conflict. */
-export const isTransient = (error: unknown) => {
-  const e = error as { errorLabels?: unknown; hasErrorLabel?: unknown } | null
-  if (!e || typeof e !== 'object') return false
-  if (typeof e.hasErrorLabel === 'function') {
-    try {
-      if ((e.hasErrorLabel as (l: string) => boolean).call(e, 'TransientTransactionError')) return true
-    } catch {
-      /* fall through to the plain list */
-    }
-  }
-  return Array.isArray(e.errorLabels) && e.errorLabels.includes('TransientTransactionError')
-}
+/**
+ * Whether a value names an open transaction. Adapters name one with a string or a number. A database without transactions
+ * answers null, and Payload can leave that pending answer on the request as a promise or an empty object.
+ */
+export const isTransactionId = (value: unknown): value is string | number => (typeof value === 'string' && value !== '') || typeof value === 'number'
 
-/** A write that lost to another write on the same record inside a transaction, as MongoDB reports it. */
+/**
+ * A write that lost to another write on the same record inside a transaction, as MongoDB reports it (code 112). MongoDB
+ * puts its retry label, TransientTransactionError, on this error and on others too, such as a write that arrives while
+ * the replica set changes its primary. Only the code is read here, so those others are never taken for a lost write.
+ */
 export const isWriteConflict = (error: unknown) => {
   const e = error as { code?: unknown; codeName?: unknown } | null
   return !!e && typeof e === 'object' && (e.code === 112 || e.codeName === 'WriteConflict')

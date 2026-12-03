@@ -2,7 +2,7 @@ import type { CollectionAfterChangeHook, CollectionAfterReadHook, CollectionBefo
 
 import { keyedHash, newToken } from './crypto.js'
 import { answerEndpoint, offerEndpoint } from './answer.js'
-import { ALREADY_WAITING, allowTry, closedKey, emit, exactlyTrue, idOf, isReadOnly, isTaken, isTransient, isWriteConflict, refuse, secretOf, toInvitation, withdrawSeam } from './support.js'
+import { ALREADY_WAITING, allowTry, closedKey, emit, exactlyTrue, idOf, isReadOnly, isTaken, isTransactionId, isWriteConflict, refuse, secretOf, toInvitation, withdrawSeam } from './support.js'
 import type { Invitation, Resolved } from './types.js'
 
 /** The plain token on its way from the save to `send`, kept beside the request and never on it. */
@@ -141,7 +141,7 @@ export function invitationsCollection(r: Resolved): CollectionConfig {
         await req.payload.db.updateOne({ collection: r.slug as never, id: holder.id as never, data: { liveKey: closedKey(holder.id) }, req })
       } catch (error) {
         // Another send released the same stale record at the same moment, and that send now holds the address.
-        if (isWriteConflict(error) || isTransient(error)) throw refuse(ALREADY_WAITING, 409)
+        if (isWriteConflict(error)) throw refuse(ALREADY_WAITING, 409)
         throw error
       }
     }
@@ -182,7 +182,9 @@ export function invitationsCollection(r: Resolved): CollectionConfig {
       const url = typeof o.linkUrl === 'function' ? o.linkUrl(token) : `${o.linkUrl}${o.linkUrl.includes('?') ? '&' : '?'}token=${encodeURIComponent(token)}`
       const invitation = toInvitation(doc)
       // The email goes out once the save is certain. Inside a transaction, Payload's own or the host's, that is after the
-      // commit, and a rollback sends nothing. `later` is the request without the finished transaction.
+      // commit, and a rollback sends nothing. `later` is the request without the finished transaction. With no transaction
+      // the save is already in the database, so the email goes out here. A database without transactions can leave a
+      // pending null or an empty object as the request's transaction id, and neither one counts as a transaction.
       const deliver = async (later: PayloadRequest) => {
         let what = 'sent'
         try {
@@ -200,7 +202,7 @@ export function invitationsCollection(r: Resolved): CollectionConfig {
         }
       }
       const transaction = await req.transactionID
-      if (r.afterCommit.watched && transaction !== undefined && transaction !== null) {
+      if (r.afterCommit.watched && isTransactionId(transaction)) {
         const outside = new Proxy(req, {
           get: (target, key) => {
             if (key === 'transactionID') return undefined

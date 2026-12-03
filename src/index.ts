@@ -2,7 +2,7 @@ import type { Config, Plugin, PayloadRequest } from 'payload'
 
 import { answerInvitation, lookupInvitation, type InviteResult, type OfferAnswer } from './answer.js'
 import { invitationsCollection, limitsCollection } from './collection.js'
-import { ALREADY_WAITING, isTaken, isTransient, isWriteConflict, refuse } from './support.js'
+import { ALREADY_WAITING, isTaken, isTransactionId, isWriteConflict, refuse } from './support.js'
 import type { InvitationsOptions, Resolved } from './types.js'
 
 export * from './types.js'
@@ -66,28 +66,54 @@ function watchCommits(payload: { db: unknown }, r: Resolved): void {
   r.afterCommit.watched = true
 }
 
-const guarded = new WeakSet<object>()
+/**
+ * Whether the database can open a transaction, found by opening one and rolling it back with nothing in it. A database
+ * that answers with no transaction id, or that fails the try, counts as having none.
+ */
+async function hasTransactions(payload: { db: unknown }): Promise<boolean> {
+  const db = payload.db as { beginTransaction?: () => Promise<unknown>; commitTransaction?: unknown; rollbackTransaction?: (id: unknown) => Promise<unknown> }
+  if (typeof db.beginTransaction !== 'function' || typeof db.commitTransaction !== 'function' || typeof db.rollbackTransaction !== 'function') return false
+  try {
+    const id = await db.beginTransaction()
+    if (!isTransactionId(id)) return false
+    await db.rollbackTransaction(id)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** The invitation collections whose saves are watched, for each database. One plugin instance adds one slug. */
+const guarded = new WeakMap<object, Set<string>>()
 
 /**
  * Two sends from one sender to one address at the same moment end with one saved record. The loser's insert fails in the
- * database, either as a write conflict (MongoDB code 112, labeled as a transient transaction error) or on the unique
- * `liveKey`. Both are turned into the refusal a later duplicate reads, a 409 with the same reason, for the Local API and REST alike.
+ * database, either as a write conflict (MongoDB code 112) or on the unique `liveKey`. Both are turned into the refusal a
+ * later duplicate reads, a 409 with the same reason, for the Local API and REST alike. Any other failure is passed on as
+ * it came, including one that only carries MongoDB's retry label, such as a write during a change of primary. The
+ * database's `create` is wrapped once, and each plugin instance on that database adds its own collection to the watch.
  */
 function watchSends(payload: { db: unknown }, r: Resolved): void {
   const db = payload.db as { create?: (args: { collection?: unknown }) => Promise<unknown> }
-  if (typeof db.create !== 'function' || guarded.has(db)) return
+  if (typeof db.create !== 'function') return
+  const watched = guarded.get(db)
+  if (watched) {
+    watched.add(r.slug)
+    return
+  }
+  const slugs = new Set([r.slug])
   const create = db.create.bind(db)
   db.create = async (args) => {
     try {
       return await create(args)
     } catch (error) {
-      if (args?.collection !== r.slug) throw error
+      if (typeof args?.collection !== 'string' || !slugs.has(args.collection)) throw error
       const paths = ((error as { data?: { errors?: { path?: unknown }[] } }).data?.errors ?? []).map((e) => e.path)
-      if (isWriteConflict(error) || isTransient(error) || (isTaken(error) && paths.includes('liveKey'))) throw refuse(ALREADY_WAITING, 409)
+      if (isWriteConflict(error) || (isTaken(error) && paths.includes('liveKey'))) throw refuse(ALREADY_WAITING, 409)
       throw error
     }
   }
-  guarded.add(db)
+  guarded.set(db, slugs)
 }
 
 const resolvedOf =(req: PayloadRequest): Resolved => {
@@ -132,6 +158,7 @@ export const invitations =
     const days = options.linkDays ?? 7
     if (typeof days !== 'number' || !Number.isFinite(days) || days <= 0) throw new Error('payload-plugin-invitations: `linkDays` must be a number above zero')
     if (options.enabled !== undefined && typeof options.enabled !== 'boolean') throw new Error('payload-plugin-invitations: `enabled` must be true or false')
+    if (options.allowNoTransactions !== undefined && typeof options.allowNoTransactions !== 'boolean') throw new Error('payload-plugin-invitations: `allowNoTransactions` must be true or false')
     const proxies = options.limits?.proxies
     if (proxies !== undefined && (typeof proxies !== 'number' || !Number.isInteger(proxies) || proxies < 0)) throw new Error('payload-plugin-invitations: `limits.proxies` must be a whole number, zero or more')
     if (typeof options.limits?.addressOf !== 'function' && !(typeof proxies === 'number' && proxies >= 1))
@@ -160,6 +187,12 @@ export const invitations =
       },
       onInit: async (payload) => {
         await before?.(payload)
+        // The email waits for the save's commit, so a rolled-back save sends nothing. A database without transactions can't
+        // give that, and the site doesn't start on one unless the host has said it accepts the difference.
+        if (options.allowNoTransactions !== true && !(await hasTransactions(payload)))
+          throw new Error(
+            'payload-plugin-invitations: this database has no transactions, and the plugin waits for a save to commit before it emails the link. Turn transactions on (MongoDB needs a replica set, and `transactionOptions` must not be false), or pass `allowNoTransactions: true` to have the email sent straight after the save',
+          )
         watchCommits(payload, resolved)
         watchSends(payload, resolved)
         type Models = { collections?: Record<string, { collection?: { createIndex?: (k: object, o: object) => Promise<unknown> } }> }
