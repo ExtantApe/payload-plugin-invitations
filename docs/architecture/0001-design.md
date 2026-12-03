@@ -6,7 +6,7 @@ Status: **proposed, for the maintainers' review** (2026-11-29). First build 2026
 
 Invitations is being written as a general plugin so that the site this came from can later switch to it in place of its own invitation code. That site invites people by email and by codes handed over in person, and lets each person accept all, some or none of what is offered. This record describes the plugin. It leaves that site's own roles, records and rules out, and a host supplies its own through options.
 
-Decided 2026-11-28: the site's features are merged back into the plugins, then the site switches over. EXTANT APE owns the plugin and licenses it under MIT.
+Project direction as of 2026-11-28: features built on that site move into plugins, and the site then uses the plugins. EXTANT APE owns the plugin and licenses it under MIT.
 
 The standing rule for these plugins applies: each is its own agnostic plugin that works with the others and depends on none of them. Invitations imports no other plugin.
 
@@ -23,7 +23,7 @@ An **invitation** is one record. It says who sent it, who it is for, what it off
 - **To what:** one or more **offers**. The host lists the kinds in `offers`, for example `member` or `captain`. Each kind has a label and may name the collections its target comes from, so an offer can be the captain's place on one team. The plugin stores the kind and the target. It knows nothing else about them.
 - **One waiting invitation per address and site.** A second one for the same address is refused until the first is answered, withdrawn or expired.
 
-The plugin never writes a role, a membership or a seat. When the person accepts, it calls the host's `grant({ req, invitation, offer, user })` once per accepted offer. If `grant` throws, the others carry on. Nothing records or reports that it threw: the person, staff and the audit trail all read `accepted`, and the host keeps its own note of a refusal inside `grant`.
+The plugin never writes a role, a membership or a seat. When the person accepts, it calls the host's `grant({ req, invitation, offer, user })` once per accepted offer. If `grant` throws, the others carry on. The person who answered is told that offer was `refused`, with no reason. Nothing else records or reports that it threw: staff and the audit trail read `accepted`, and the host keeps its own note of a refusal inside `grant`.
 
 ### Links and codes
 
@@ -65,7 +65,7 @@ Once saved, an invitation can only be withdrawn. Every other incoming key on an 
 3. The plugin works out the answer and asks the host, through `canAccept`, whether the account may take each offer. A problem the person can fix is reported before anything is spent, so the link stays alive.
 4. The plugin spends the link or code in one conditional write.
 5. For an address with no account, the host's `createAccount` makes one. With no such function, the answer is refused and the person is told to sign up first.
-6. The plugin calls `grant` for each accepted offer and records what the person chose for each offer, `accepted` or `declined`. A `grant` that throws changes nothing in the record or the reply.
+6. The plugin calls `grant` for each accepted offer and records what the person chose for each offer, `accepted` or `declined`. A `grant` that throws changes nothing in the record. In the reply to the person who answered, that offer reads `refused`.
 7. The record becomes `answered`, with `answeredAt`, the account and a history line.
 
 Accepting nothing is a decline. A refusal after the link is spent leaves it spent.

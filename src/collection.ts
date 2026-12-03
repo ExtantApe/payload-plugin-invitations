@@ -2,7 +2,7 @@ import type { CollectionAfterChangeHook, CollectionAfterReadHook, CollectionBefo
 
 import { keyedHash, newToken } from './crypto.js'
 import { answerEndpoint, offerEndpoint } from './answer.js'
-import { allowTry, closedKey, emit, exactlyTrue, idOf, isReadOnly, isTaken, refuse, secretOf, toInvitation } from './support.js'
+import { allowTry, closedKey, emit, exactlyTrue, idOf, isReadOnly, isTaken, isWriteConflict, refuse, secretOf, toInvitation, withdrawSeam } from './support.js'
 import type { Invitation, Resolved } from './types.js'
 
 /** The plain token on its way from the save to `send`, kept beside the request and never on it. */
@@ -18,6 +18,7 @@ const hasGeo = (where: unknown, depth = 0): boolean => {
 
 const signedOut = () => refuse('Sign in to send an invitation.', 401)
 const ALREADY_WAITING = 'A waiting invitation already exists for this address. Withdraw it first, or wait for it to be answered or to expire.'
+const NO_LONGER_WAITING = 'This invitation stopped waiting before the withdrawal reached it, so it wasn’t withdrawn.'
 const ONLY_WITHDRAW = 'A sent invitation can only be withdrawn. Send `status: "withdrawn"` and nothing else changes.'
 
 /** The rows of a hash-free copy of one stored invitation, or null. */
@@ -58,6 +59,24 @@ export function invitationsCollection(r: Resolved): CollectionConfig {
       const original = (originalDoc ?? {}) as Record<string, unknown>
       if ((data as Record<string, unknown>)?.status !== 'withdrawn') throw refuse(ONLY_WITHDRAW, 400)
       if (!isWaiting(original, now)) throw refuse('Only a waiting invitation can be withdrawn.', 400)
+      await withdrawSeam.beforeWrite?.()
+      // The withdrawal itself is one conditional write: it lands only while the record still waits. The check above read the
+      // record a moment ago, and an answer may have spent the link since. Without this, Payload's own write by id would turn
+      // an answered invitation into a withdrawn one. With no transaction the write matches nothing. Inside one the database
+      // reports a conflict. Both are the same 409, and nothing is changed.
+      let won: unknown
+      try {
+        won = await req.payload.db.updateOne({
+          collection: r.slug as never,
+          where: { and: [{ id: { equals: original.id } }, { status: { equals: 'pending' } }, { expires: { greater_than: now.toISOString() } }] },
+          data: { status: 'withdrawn' },
+          req,
+        })
+      } catch (error) {
+        if (!isWriteConflict(error)) throw error
+        won = null
+      }
+      if (!won) throw refuse(NO_LONGER_WAITING, 409)
       return { status: 'withdrawn' }
     }
 

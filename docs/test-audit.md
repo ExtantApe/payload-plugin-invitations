@@ -2,6 +2,23 @@
 
 Kept by this repo's owning session, per `~/Code/CLAUDE.md`, "Test self-audits". Newest first.
 
+## 2026-12-02: the second review
+
+- Promises changed or added: the person who answered is told `refused` when `grant` throws, with no reason, and staff and the audit trail can't tell (this replaces the promise in the entry below that the reply is the same either way); a withdrawal never overwrites an answer and reads 409 when the answer got there first; the plugin refuses to start when a function option is given anything else; every test stops what it started and removes only the folder it recorded.
+- Covered (103 tests, 18 added, 5 rewritten):
+  - `tells the person who answered that an offer was refused when grant throws, with no reason, and the link stays spent` (rewritten): the whole reply body is compared, the stored answers read `accepted`, the error's words are in no reply, row or event, the link is spent, and an inviter who isn't staff can't read the outcome.
+  - `tells the person the same through server code, with nothing of the error in the result` (added): `answerOffer` returns `refused` and nothing else for that offer.
+  - `shows staff and the audit trail the same thing whether grant went through or threw, while the person who answered is told` (rewritten): what staff read over Local, REST and GraphQL and what `onEvent` receives are identical for a granted answer and one where every `grant` threw, and the reply reads `refused` for each.
+  - `a withdrawal that overlaps an answer` (added, three tests of four rounds each): a test seam holds the withdrawal after its read and check. The person then answers and the grant runs. The withdrawal is released and reads 409 with its reason, and the stored record is byte for byte what the answer left: `answered`, no hash, no `withdrawn` history line, no `withdrawn` event, one grant. Run through the Local API inside Payload's transaction, the Local API with `disableTransaction`, and REST. Each checks whether a transaction was begun, so both paths are known to have run.
+  - `still withdraws a waiting invitation with no transaction, and clears the hash` (added).
+  - `lets exactly one win between an answer and a withdrawal` (rewritten): it now checks the withdrawal's own result on both outcomes. It used to discard it.
+  - `setup mistakes` (11 added by `it.each`, 1 more added): each of `canInvite`, `canManage`, `canDelete`, `canAccept`, `onEvent`, `senderLabel`, `isReadOnly`, `limits.allow` and `limits.addressOf` given `true`, `false`, two strings, 1, 0, `null`, an object and an array refuses to start with a message naming the option, and starts with a function or nothing. `grant` and `send` the same, and `undefined` too. `limits` that isn't an object. The message names the kind of value and never prints it.
+  - `gives one plain refusal when canAccept says no` and `treats anything but an exact true from canAccept as a refusal` (rewritten): both run on the main site through a swappable rule. They check the status, the reason and that the stored row is unchanged. The second used to start six sites in a row, which is what ran past the time limit on a slower machine. The first looked for `18` in stored rows, which a date or time can hold. It now looks for a marker string.
+  - `the test harness` (added): a site whose work throws is stopped, its recorded folder is gone and a neighboring folder is untouched.
+  - Every site started inside a test now runs through `withSite`, which stops it in a `finally`. The three sites started in `beforeAll` stop in `afterAll`.
+- Gaps added: all of the above.
+- Gaps skipped (and why): telling a deliberate refusal in `grant` from a fault (the plugin can't, and the decisions file says so); a write conflict on a database other than MongoDB (only MongoDB runs here); a withdrawal against an answer inside a host's own transaction (the answer's conditional write then waits on or conflicts with the withdrawal, and either way one of them is refused, but no test holds both open); a process killed outright mid-test (no `finally` runs then, so a folder can stay behind; nothing in the suite can clean up after its own kill).
+
 ## 2026-12-02: the answer to the person, after three rulings
 
 - Promises changed: the reply to the person answering is the same whether `grant` went through or threw; the design record names no event the code doesn't send; the README says the two unique fields need a SQL migration nobody has written.

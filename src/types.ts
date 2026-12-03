@@ -77,8 +77,8 @@ export type InvitationsOptions = {
   canAccept?: (args: { req: PayloadRequest; invitation: Invitation; offers: InvitationOffer[]; user: Account }) => unknown
   /**
    * Gives one accepted offer to the account. Throwing refuses that offer and the others carry on. The person answering is told
-   * the offer was refused, with no reason. The plugin stores and reports only that the person accepted, so keep your own note
-   * of a refusal if you need one.
+   * the offer was refused, with no reason. The plugin stores and reports only that the person accepted, so staff and the audit
+   * trail can't tell a refused grant from a given one. Keep your own note of a refusal if you need one.
    */
   grant: (args: { req: PayloadRequest; invitation: Invitation; offer: InvitationOffer; user: Account }) => void | Promise<void>
   /** Emails the link. Called once, after the save is committed. A save that is rolled back sends nothing. */

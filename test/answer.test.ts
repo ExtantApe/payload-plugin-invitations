@@ -1,10 +1,16 @@
+import { existsSync } from 'node:fs'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
 import { configToSchema } from '@payloadcms/graphql'
 import { commitTransaction, createLocalReq, initTransaction, killTransaction } from 'payload'
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 
 import { keyedHash, sameHash } from '../src/crypto.js'
 import { answerOffer, lookupOffer } from '../src/index.js'
-import { startSite, type Site, type U } from './harness.js'
+import { withdrawSeam } from '../src/support.js'
+import { startSite, withSite, type Site, type U } from './harness.js'
 
 let h: Site
 let ann: U // staff
@@ -19,7 +25,7 @@ beforeAll(async () => {
   dan = await h.make('dan@example.com')
 })
 afterAll(async () => {
-  await h.stop()
+  await h?.stop()
 })
 beforeEach(() => h.wipe())
 
@@ -95,13 +101,13 @@ describe('one answer for every dead link', () => {
   })
 
   it('treats a plugin that is switched off as a dead link', async () => {
-    const off = await startSite({ enabled: false })
-    const user = await off.make('off@example.com', { staff: true })
-    void user
-    const res = await off.call('/invitations/offer', { body: { token: 'anything' } })
-    expect(res).toMatchObject({ status: 404 })
-    expect((await off.call('/invitations/answer', { body: { token: 'anything', accept: [] } })).status).toBe(404)
-    await off.stop()
+    await withSite({ enabled: false }, async (off) => {
+      const user = await off.make('off@example.com', { staff: true })
+      void user
+      const res = await off.call('/invitations/offer', { body: { token: 'anything' } })
+      expect(res).toMatchObject({ status: 404 })
+      expect((await off.call('/invitations/answer', { body: { token: 'anything', accept: [] } })).status).toBe(404)
+    })
   })
 })
 
@@ -189,68 +195,79 @@ describe('answering', () => {
   })
 
   it('gives one plain refusal when canAccept says no, whatever its reason and whoever asks, before anything is spent', async () => {
-    const strict = await startSite({
-      limits: { link: { max: 1000 } },
-      canAccept: ({ offers }) => (offers.some((o) => o.kind === 'captain') ? 'Captains must be 18 or older.' : true),
-    })
-    const staff = await strict.make('s@example.com', { staff: true })
-    await strict.make('dan@example.com')
-    await strict.invite(staff, { email: 'dan@example.com', offers: [{ kind: 'member' }, { kind: 'captain', target: { relationTo: 'teams', value: (await strict.payload.create({ collection: 'teams', data: {} as never })).id } }] })
-    const token = strict.sent[0]!.token
+    // A marker that no id, date, hash or stored field can hold by chance.
+    const MARK = 'zq-host-reason-zq'
+    h.rules.canAccept = ({ offers }) => (offers.some((o) => o.kind === 'captain') ? `${MARK}: this account is too young to lead a team.` : true)
+    const made = await two()
+    const token = h.sent[0]!.token
+    const before = JSON.stringify(await h.stored(made.id))
+    h.events.length = 0
     const plain = { error: 'not-allowed', message: 'This account can’t take these offers.' }
     // Someone who holds the link and isn't signed in.
-    const held = await strict.call('/invitations/answer', { body: { token, accept: [1] } })
+    const held = await answerRest(token, [1])
     expect(held.status).toBe(403)
     expect(held.json).toEqual(plain)
     // The account itself, signed in, reads the very same thing.
-    const own = await strict.call('/invitations/answer', { body: { token, accept: [1] }, token: await strict.login('dan@example.com') })
+    const own = await answerRest(token, [1], await h.login('dan@example.com'))
     expect(own.status).toBe(403)
     expect(own.text).toBe(held.text)
-    expect(await answerOffer(await createLocalReq({}, strict.payload), { token, accept: [1] })).toMatchObject({ ok: false, status: 403, ...plain })
+    expect(await answerOffer(await req(), { token, accept: [1] })).toMatchObject({ ok: false, status: 403, ...plain })
     // The host's words are nowhere: no response, stored row or event.
-    expect(held.text + own.text + (await strict.raw('invitations')).join() + JSON.stringify(strict.events)).not.toMatch(/\b18\b|Captains/)
-    expect(strict.grants).toHaveLength(0)
-    expect((await strict.call('/invitations/offer', { body: { token } })).status).toBe(200)
-    expect((await strict.call('/invitations/answer', { body: { token, accept: [0] } })).status).toBe(200)
-    await strict.stop()
+    const everywhere = held.text + own.text + (await h.raw('invitations')).join() + JSON.stringify(h.events)
+    expect(everywhere).not.toContain(MARK)
+    expect(everywhere).not.toMatch(/too young/)
+    // Nothing changed: no grant, no event, the same stored row, and the link still works.
+    expect(h.grants).toHaveLength(0)
+    expect(h.events).toHaveLength(0)
+    expect(JSON.stringify(await h.stored(made.id))).toBe(before)
+    expect((await h.call('/invitations/offer', { body: { token } })).status).toBe(200)
+    expect((await answerRest(token, [0])).status).toBe(200)
   })
 
   it('treats anything but an exact true from canAccept as a refusal', async () => {
-    for (const verdict of [false, 1, 'true-ish' as unknown, undefined, null]) {
-      const s = await startSite({ limits: { link: { max: 1000 } }, canAccept: () => (verdict === 'true-ish' ? '' : verdict) })
-      const staff = await s.make('s@example.com', { staff: true })
-      await s.make('dan@example.com')
-      await s.invite(staff, { email: 'dan@example.com' })
-      const res = await s.call('/invitations/answer', { body: { token: s.sent[0]!.token, accept: [0] } })
+    const made = await two()
+    const token = h.sent[0]!.token
+    const before = JSON.stringify(await h.stored(made.id))
+    for (const verdict of [false, 1, 0, '', 'true', undefined, null, {}, [], Promise.resolve(false), Promise.resolve('true')]) {
+      h.rules.canAccept = () => verdict
+      const res = await answerRest(token, [0])
       expect(res.status).toBe(403)
-      expect(s.grants).toHaveLength(0)
-      await s.stop()
+      expect(res.json.error).toBe('not-allowed')
     }
-    const throws = await startSite({
-      limits: { link: { max: 1000 } },
-      canAccept: () => {
-        throw new Error('boom')
-      },
-    })
-    const staff = await throws.make('s@example.com', { staff: true })
-    await throws.make('dan@example.com')
-    await throws.invite(staff, { email: 'dan@example.com' })
-    expect((await throws.call('/invitations/answer', { body: { token: throws.sent[0]!.token, accept: [0] } })).status).toBe(403)
-    await throws.stop()
+    h.rules.canAccept = () => {
+      throw new Error('boom')
+    }
+    const threw = await answerRest(token, [0])
+    expect(threw.status).toBe(403)
+    expect(threw.json.error).toBe('not-allowed')
+    h.rules.canAccept = () => Promise.reject(new Error('boom later'))
+    expect((await answerRest(token, [0])).status).toBe(403)
+    expect(h.grants).toHaveLength(0)
+    expect(JSON.stringify(await h.stored(made.id))).toBe(before)
+    // An exact true, plain or from a promise, passes.
+    h.rules.canAccept = () => Promise.resolve(true)
+    expect((await answerRest(token, [0])).status).toBe(200)
+    expect(h.grants).toHaveLength(1)
   })
 
-  it('gives the person the same answer whether grant threw or not, and the link stays spent', async () => {
+  it('tells the person who answered that an offer was refused when grant throws, with no reason, and the link stays spent', async () => {
+    const MARK = 'zq-grant-reason-zq'
     const made = await two()
     h.rules.grant = ({ kind }) => {
-      if (kind === 'member') throw new Error('club is full')
+      if (kind === 'member') throw new Error(`${MARK}: the club is full`)
     }
     const res = await answerRest(h.sent[0]!.token, [0, 1])
     expect(res.status).toBe(200)
-    expect(res.json.answers.map((a: { status: string }) => a.status)).toEqual(['accepted', 'accepted'])
-    expect(res.text).not.toMatch(/refused/)
+    // The whole reply: the refused offer carries a status and nothing else.
+    expect(res.json).toEqual({ ok: true, answers: [{ index: 0, kind: 'member', status: 'refused' }, { index: 1, kind: 'captain', status: 'accepted' }] })
     expect(h.grants.map((g) => g.kind)).toEqual(['captain'])
-    expect((await h.stored(made.id))!.status).toBe('answered')
-    expect(res.text + JSON.stringify(h.events) + (await h.raw('invitations')).join()).not.toMatch(/club is full/)
+    const row = (await h.stored(made.id))!
+    expect(row.status).toBe('answered')
+    // The record holds what the person chose, so the refused offer reads accepted there.
+    expect(row.answers.map((a: { kind: string; status: string }) => [a.kind, a.status])).toEqual([['member', 'accepted'], ['captain', 'accepted']])
+    const everywhere = res.text + JSON.stringify(h.events) + (await h.raw('invitations')).join()
+    expect(everywhere).not.toContain(MARK)
+    expect(everywhere).not.toMatch(/club is full/)
     expect((await answerRest(h.sent[0]!.token, [0])).status).toBe(404)
     // Someone who may invite, and isn't staff, has no way to read how the offers came out.
     h.rules.canInvite = () => true
@@ -262,7 +279,19 @@ describe('answering', () => {
     }
   })
 
-  it('shows the person, staff and the audit trail the same thing whether grant went through or threw', async () => {
+  it('tells the person the same through server code, with nothing of the error in the result', async () => {
+    const MARK = 'zq-grant-reason-zq'
+    await two()
+    h.rules.grant = () => {
+      throw new Error(`${MARK}: not for this account`)
+    }
+    const out = await answerOffer(await req(), { token: h.sent[0]!.token, accept: [1] })
+    expect(out).toEqual({ ok: true, answers: [{ index: 0, kind: 'member', status: 'declined' }, { index: 1, kind: 'captain', status: 'refused' }] })
+    expect(h.grants).toHaveLength(0)
+  })
+
+  it('shows staff and the audit trail the same thing whether grant went through or threw, while the person who answered is told', async () => {
+    const MARK = 'zq-grant-reason-zq'
     // What staff can read and what onEvent receives, with the parts that differ by record taken out.
     const view = async (id: unknown) => {
       const doc = (await h.payload.findByID({ collection: 'invitations' as never, id: id as never, user: h.as(ann), overrideAccess: false, depth: 0 })) as unknown as Record<string, any>
@@ -280,20 +309,24 @@ describe('answering', () => {
     const whenGranted = await view(granted.id)
     await h.wipe()
     const vetoed = await two()
+    // For example a host whose grant refuses an account a guardian has not approved.
     h.rules.grant = () => {
-      throw new Error('under 13')
+      throw new Error(`${MARK}: vetoed`)
     }
     h.events.length = 0
     const threwReply = await answerRest(h.sent[0]!.token, [0, 1])
-    expect(threwReply.json.answers.map((a: { status: string }) => a.status)).toEqual(['accepted', 'accepted'])
-    // The person's whole reply is the same, status code and body, and says nothing about access.
+    // The person who answered is told, with the same status code and no reason.
     expect(threwReply.status).toBe(grantedReply.status)
-    expect(threwReply.text).toBe(grantedReply.text)
-    expect(threwReply.text).not.toMatch(/refused|under 13|fail|denied|couldn/i)
+    expect(threwReply.json.answers.map((a: { status: string }) => a.status)).toEqual(['refused', 'refused'])
+    expect(threwReply.text).not.toContain(MARK)
+    expect(threwReply.text).not.toMatch(/vetoed/)
     expect(h.grants).toHaveLength(0)
+    // Staff and the audit trail read exactly what they read when the grants went through.
     expect(await view(vetoed.id)).toBe(whenGranted)
     expect(whenGranted).not.toMatch(/refused|grant-threw|offerRefused/)
-    expect((await h.raw('invitations')).join()).not.toMatch(/refused|under 13/)
+    const rows = (await h.raw('invitations')).join()
+    expect(rows).not.toMatch(/refused|vetoed/)
+    expect(rows).not.toContain(MARK)
     // Over REST and GraphQL too, staff read only what the person chose.
     const rest = await h.call(`/invitations/${vetoed.id}`, { method: 'GET', token: await h.login('ann@example.com') })
     expect(rest.status).toBe(200)
@@ -350,12 +383,138 @@ describe('two answers at the same moment', () => {
         h.refused(h.payload.update({ collection: 'invitations' as never, id: made.id, data: { status: 'withdrawn' } as never, user: h.as(ann), overrideAccess: false })),
       ])
       const row = await h.stored(made.id)
-      // Either the answer won and the record is answered, or the withdrawal won and nothing was granted.
-      if (answered.ok) expect(h.grants).toHaveLength(1)
-      else expect(h.grants).toHaveLength(0)
-      expect(['answered', 'withdrawn']).toContain(row!.status)
-      if (row!.status === 'withdrawn') expect(h.grants).toHaveLength(0)
-      void withdrawn
+      if (answered.ok) {
+        // The answer won: the withdrawal was refused, the record is answered and the grant ran once.
+        expect(withdrawn).not.toBeNull()
+        expect([400, 409]).toContain(withdrawn!.status)
+        expect(row!.status).toBe('answered')
+        expect(h.grants).toHaveLength(1)
+      } else {
+        // The withdrawal won: the answer read as a dead link and nothing was granted.
+        expect(answered).toMatchObject({ ok: false, error: 'invalid' })
+        expect(withdrawn).toBeNull()
+        expect(row!.status).toBe('withdrawn')
+        expect(h.grants).toHaveLength(0)
+      }
+    }
+  })
+})
+
+describe('a withdrawal that overlaps an answer', () => {
+  type Out = { status: number | undefined; text: string }
+  const ways: [string, boolean, (id: unknown) => Promise<Out>][] = [
+    [
+      'through the Local API inside Payload’s transaction',
+      true,
+      async (id) => {
+        const e = await h.refused(h.payload.update({ collection: 'invitations' as never, id: id as never, data: { status: 'withdrawn' } as never, user: h.as(ann), overrideAccess: false }))
+        return { status: e ? e.status : 200, text: e?.message ?? '' }
+      },
+    ],
+    [
+      'through the Local API with no transaction',
+      false,
+      async (id) => {
+        const e = await h.refused(h.payload.update({ collection: 'invitations' as never, id: id as never, data: { status: 'withdrawn' } as never, user: h.as(ann), overrideAccess: false, disableTransaction: true }))
+        return { status: e ? e.status : 200, text: e?.message ?? '' }
+      },
+    ],
+    [
+      'over REST',
+      true,
+      async (id) => {
+        const res = await h.call(`/invitations/${id}`, { method: 'PATCH', body: { status: 'withdrawn' }, token: await h.login('ann@example.com') })
+        return { status: res.status, text: res.text }
+      },
+    ],
+  ]
+
+  it.each(ways)('is refused with a 409 and leaves the granted invitation as it was, %s, four rounds', async (_name, inTransaction, withdraw) => {
+    const db = h.payload.db as unknown as { beginTransaction: (...a: unknown[]) => Promise<unknown> }
+    const begin = db.beginTransaction
+    for (let round = 0; round < 4; round++) {
+      await h.wipe()
+      const made = await h.invite(ann, { email: 'dan@example.com', offers: [{ kind: 'member' }] })
+      const token = h.sent[0]!.token
+      h.events.length = 0
+      // Hold the withdrawal after it has read the waiting record and passed its check, and before it writes.
+      let reached!: () => void
+      const atWrite = new Promise<void>((resolve) => (reached = resolve))
+      let release!: () => void
+      const gate = new Promise<void>((resolve) => (release = resolve))
+      let held = 0
+      let began = 0
+      withdrawSeam.beforeWrite = async () => {
+        held++
+        reached()
+        await gate
+      }
+      db.beginTransaction = (...a: unknown[]) => {
+        began++
+        return begin.apply(db, a)
+      }
+      try {
+        const pending = withdraw(made.id)
+        await Promise.race([atWrite, pending.then((out) => Promise.reject(new Error(`the withdrawal ended before its write: ${out.status}`)))])
+        // While it waits, the person answers and the grant goes through.
+        expect(await answerOffer(await req(), { token, accept: [0] })).toEqual({ ok: true, answers: [{ index: 0, kind: 'member', status: 'accepted' }] })
+        expect(h.grants).toHaveLength(1)
+        const afterAnswer = JSON.stringify(await h.stored(made.id))
+        release()
+        const out = await pending
+        expect(held).toBe(1)
+        expect(began > 0).toBe(inTransaction)
+        // The status, the reason, and nothing changed.
+        expect(out.status).toBe(409)
+        expect(out.text).toMatch(/stopped waiting before the withdrawal reached it/)
+        expect(out.text).not.toMatch(/dan@example/)
+        expect(JSON.stringify(await h.stored(made.id))).toBe(afterAnswer)
+        const row = (await h.stored(made.id))!
+        expect(row.status).toBe('answered')
+        expect(row.tokenHash ?? null).toBeNull()
+        expect(row.liveKey).toBe(`closed:${made.id}`)
+        expect(row.answers.map((a: { status: string }) => a.status)).toEqual(['accepted'])
+        expect(row.history.map((x: { what: string }) => x.what)).toEqual(['created', 'sent', 'answered', 'offer accepted: member'])
+        expect(h.events.map((e) => e.type)).toEqual(['answered', 'offerAccepted'])
+        expect(h.grants).toHaveLength(1)
+      } finally {
+        withdrawSeam.beforeWrite = undefined
+        db.beginTransaction = begin
+        release()
+      }
+    }
+  })
+
+  it('still withdraws a waiting invitation with no transaction, and clears the hash', async () => {
+    const made = await h.invite(ann, { email: 'dan@example.com', offers: [{ kind: 'member' }] })
+    const token = h.sent[0]!.token
+    await h.payload.update({ collection: 'invitations' as never, id: made.id, data: { status: 'withdrawn' } as never, user: h.as(ann), overrideAccess: false, disableTransaction: true })
+    const row = (await h.stored(made.id))!
+    expect(row.status).toBe('withdrawn')
+    expect(row.tokenHash ?? null).toBeNull()
+    expect(row.history.map((x: { what: string }) => x.what)).toEqual(['created', 'sent', 'withdrawn'])
+    expect(await answerOffer(await req(), { token, accept: [0] })).toMatchObject({ ok: false, error: 'invalid' })
+    expect(h.grants).toHaveLength(0)
+  })
+})
+
+describe('the test harness', () => {
+  it('stops a site and removes the folder it recorded when the work throws, and touches no other folder', async () => {
+    const neighbor = await mkdtemp(join(tmpdir(), 'invitations-test-neighbor-'))
+    let folder = ''
+    try {
+      await expect(
+        withSite({}, async (site) => {
+          folder = site.folder
+          expect(existsSync(folder)).toBe(true)
+          throw new Error('the test failed here')
+        }),
+      ).rejects.toThrow('the test failed here')
+      expect(folder).not.toBe('')
+      expect(existsSync(folder)).toBe(false)
+      expect(existsSync(neighbor)).toBe(true)
+    } finally {
+      await rm(neighbor, { recursive: true, force: true })
     }
   })
 })
@@ -377,18 +536,18 @@ describe('the hash', () => {
   })
 
   it('hashes with the secret option when one is given, so another secret finds nothing', async () => {
-    const own = await startSite({ secret: 'a-different-secret' })
-    const staff = await own.make('s@example.com', { staff: true })
-    await own.make('dan@example.com')
-    await own.invite(staff, { email: 'dan@example.com' })
-    const token = own.sent[0]!.token
-    const stored = (await own.raw('invitations'))[0]!
-    expect(stored).toContain(keyedHash('a-different-secret', 'link', token))
-    expect(stored).not.toContain(keyedHash(own.payload.secret, 'link', token))
-    expect((await own.call('/invitations/offer', { body: { token } })).status).toBe(200)
-    // Under Payload's own secret the same stored token hash is a different value, so a rotated secret ends every waiting link.
-    expect(keyedHash(own.payload.secret, 'link', token)).not.toBe(keyedHash('a-different-secret', 'link', token))
-    await own.stop()
+    await withSite({ secret: 'a-different-secret' }, async (own) => {
+      const staff = await own.make('s@example.com', { staff: true })
+      await own.make('dan@example.com')
+      await own.invite(staff, { email: 'dan@example.com' })
+      const token = own.sent[0]!.token
+      const stored = (await own.raw('invitations'))[0]!
+      expect(stored).toContain(keyedHash('a-different-secret', 'link', token))
+      expect(stored).not.toContain(keyedHash(own.payload.secret, 'link', token))
+      expect((await own.call('/invitations/offer', { body: { token } })).status).toBe(200)
+      // Under Payload's own secret the same stored token hash is a different value, so a rotated secret ends every waiting link.
+      expect(keyedHash(own.payload.secret, 'link', token)).not.toBe(keyedHash('a-different-secret', 'link', token))
+    })
   })
 })
 

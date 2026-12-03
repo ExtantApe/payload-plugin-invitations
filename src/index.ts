@@ -11,6 +11,12 @@ const KEY = 'invitations'
 
 const INTERNAL = ['tokenHash', 'liveKey']
 
+/** The optional options that take a function. Any other value for one of them stops the site from starting. */
+const FUNCTION_OPTIONS = ['canInvite', 'canManage', 'canDelete', 'canAccept', 'onEvent', 'senderLabel', 'isReadOnly'] as const
+const LIMIT_FUNCTION_OPTIONS = ['allow', 'addressOf'] as const
+/** The kind of a wrong value, for a startup message. The value itself is never printed. */
+const given = (value: unknown) => (value === null ? 'null' : Array.isArray(value) ? 'an array' : typeof value === 'object' ? 'an object' : `a ${typeof value}`)
+
 /** Removes the internal fields from each GraphQL type Payload built for the collection. */
 function dropInternalFields(types: Record<string, unknown> | undefined): void {
   type Lazy = { _fields?: unknown; ofType?: unknown }
@@ -84,8 +90,19 @@ export const invitations =
     if (!Array.isArray(options.offers) || options.offers.length === 0) throw new Error('payload-plugin-invitations: pass `offers`, the kinds of thing an invitation can offer')
     const values = options.offers.map((k) => k?.value)
     if (values.some((v) => typeof v !== 'string' || v === '') || new Set(values).size !== values.length) throw new Error('payload-plugin-invitations: every offer needs its own non-empty `value`')
-    if (typeof options.grant !== 'function') throw new Error('payload-plugin-invitations: pass `grant`, the function that gives an accepted offer to the account')
-    if (typeof options.send !== 'function') throw new Error('payload-plugin-invitations: pass `send`, the function that emails the link')
+    // Every option that takes a function is checked here. A value such as `canInvite: true` would otherwise start, and only
+    // fail later, inside a request.
+    const o = options as unknown as Record<string, unknown>
+    if (options.limits !== undefined && (options.limits === null || typeof options.limits !== 'object')) throw new Error('payload-plugin-invitations: `limits` must be an object, or left out')
+    const limits = (options.limits ?? {}) as Record<string, unknown>
+    if (typeof o.grant !== 'function') throw new Error('payload-plugin-invitations: pass `grant`, the function that gives an accepted offer to the account')
+    if (typeof o.send !== 'function') throw new Error('payload-plugin-invitations: pass `send`, the function that emails the link')
+    for (const name of FUNCTION_OPTIONS) {
+      if (o[name] !== undefined && typeof o[name] !== 'function') throw new Error(`payload-plugin-invitations: \`${name}\` must be a function, or left out. It was given ${given(o[name])}`)
+    }
+    for (const name of LIMIT_FUNCTION_OPTIONS) {
+      if (limits[name] !== undefined && typeof limits[name] !== 'function') throw new Error(`payload-plugin-invitations: \`limits.${name}\` must be a function, or left out. It was given ${given(limits[name])}`)
+    }
     if (typeof options.linkUrl !== 'string' && typeof options.linkUrl !== 'function') throw new Error('payload-plugin-invitations: pass `linkUrl`, the page where the person opens the invitation')
     const days = options.linkDays ?? 7
     if (typeof days !== 'number' || !Number.isFinite(days) || days <= 0) throw new Error('payload-plugin-invitations: `linkDays` must be a number above zero')

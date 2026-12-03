@@ -62,7 +62,11 @@ export async function lookupInvitation(req: PayloadRequest, r: Resolved, token: 
   }
 }
 
-export type OfferAnswer = { index: number; kind: string; status: 'accepted' | 'declined' }
+/**
+ * One offer's outcome, as told to the person who answered. `refused` means they took the offer and the host's `grant`
+ * threw. It appears only in this reply. The record, the history and the events hold `accepted` or `declined`.
+ */
+export type OfferAnswer = { index: number; kind: string; status: 'accepted' | 'declined' | 'refused' }
 
 /**
  * The person's answer. `accept` lists the offers they take, by position in the list the offer page showed. An empty list
@@ -101,8 +105,8 @@ export async function answerInvitation(req: PayloadRequest, r: Resolved, input: 
     }
 
     // Spend the link, and record the person's answer, in one conditional write. Nothing before this point changed anything, so
-    // a refusal above leaves the link alive. The record holds what the person chose. What `grant` then does is the host's to
-    // know, so neither the record, an event nor the reply says whether a grant went through.
+    // a refusal above leaves the link alive. The record holds what the person chose. Whether `grant` then went through is
+    // told to the person answering and to nobody else, so neither the record nor an event says it.
     const now = new Date()
     const at = now.toISOString()
     const choices = offers.map((offer, index) => ({ index, offer, took: chosen.has(index) }))
@@ -139,9 +143,9 @@ export async function answerInvitation(req: PayloadRequest, r: Resolved, input: 
         await r.options.grant({ req, invitation, offer, user: account! })
         answers.push({ index, kind: offer.kind, status: 'accepted' })
       } catch {
-        // The answer reads the same as when `grant` went through. The person is told what they chose, so nothing in the reply
-        // says whether access was given. The link stays spent and the other offers carry on.
-        answers.push({ index, kind: offer.kind, status: 'accepted' })
+        // The person who answered is told this offer was refused, with no reason, so they know what they did not get.
+        // Nothing of the error is passed on. The link stays spent and the other offers carry on.
+        answers.push({ index, kind: offer.kind, status: 'refused' })
       }
     }
     return { ok: true, answers }

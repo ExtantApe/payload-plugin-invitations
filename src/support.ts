@@ -94,6 +94,15 @@ export function addressOf(req: PayloadRequest, r: Resolved): string | null {
 /** Payload's adapters report a broken unique rule as a ValidationError. */
 export const isTaken = (error: unknown) => (error as { name?: unknown } | null)?.name === 'ValidationError'
 
+/** Test seam: runs between a withdrawal's read of the record and its write, so a test can hold a withdrawal at that point. */
+export const withdrawSeam: { beforeWrite?: () => Promise<void> } = {}
+
+/** A write that lost to another write on the same record inside a transaction, as MongoDB reports it. */
+export const isWriteConflict = (error: unknown) => {
+  const e = error as { code?: unknown; codeName?: unknown } | null
+  return !!e && typeof e === 'object' && (e.code === 112 || e.codeName === 'WriteConflict')
+}
+
 /** Test seam: runs between the limiter's read of a key's slots and its write, so a test can hold tries at that point. */
 export const limiterSeam: { afterRead?: () => Promise<void> } = {}
 

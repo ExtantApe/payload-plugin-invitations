@@ -1,3 +1,7 @@
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
 import { mongooseAdapter } from '@payloadcms/db-mongodb'
 import { MongoMemoryReplSet } from 'mongodb-memory-server'
 import { buildConfig, createLocalReq, getPayload, handleEndpoints, type Payload, type PayloadRequest } from 'payload'
@@ -6,7 +10,8 @@ import { invitations, type InvitationEvent, type InvitationsOptions } from '../s
 
 /**
  * A made-up site: users (staff may invite and manage), teams (an offer can be a place on a team) and the plugin, with
- * host rules that tests can swap through `rules`. Everything lives in an in-memory MongoDB replica set that `stop` shuts down.
+ * host rules that tests can swap through `rules`. Everything lives in a throwaway MongoDB replica set that `stop` shuts down.
+ * The database's folder is one this harness made and recorded, and `stop` removes that folder and no other.
  */
 export const PW = 'correct-horse-battery'
 let sites = 0
@@ -16,8 +21,35 @@ export type Sent = { to: string; url: string; token: string }
 
 export type Site = Awaited<ReturnType<typeof startSite>>
 
+/** Starts a site, runs the test's work on it and stops it, whether the work passed or threw. */
+export async function withSite<T>(over: Partial<InvitationsOptions>, run: (site: Site) => Promise<T>): Promise<T> {
+  const site = await startSite(over)
+  try {
+    return await run(site)
+  } finally {
+    await site.stop()
+  }
+}
+
 export async function startSite(over: Partial<InvitationsOptions> = {}) {
-  const mongo = await MongoMemoryReplSet.create({ replSet: { count: 1, storageEngine: 'wiredTiger' } })
+  const folder = await mkdtemp(join(tmpdir(), 'invitations-test-'))
+  let mongo: MongoMemoryReplSet | undefined
+  let payload: Payload | undefined
+  let stopped = false
+  /** Closes the connection, stops the database and removes the one folder recorded above. Each step runs even if the one before failed. */
+  const stop = async () => {
+    if (stopped) return
+    stopped = true
+    try {
+      await payload?.db?.destroy?.()
+    } finally {
+      try {
+        await mongo?.stop({ doCleanup: true, force: true })
+      } finally {
+        await rm(folder, { recursive: true, force: true })
+      }
+    }
+  }
   const sent: Sent[] = []
   const events: Omit<InvitationEvent, 'req'>[] = []
   const grants: { kind: string; user: string; invitation: string }[] = []
@@ -26,12 +58,13 @@ export async function startSite(over: Partial<InvitationsOptions> = {}) {
     canManage?: (a: { req: PayloadRequest; doc: unknown }) => unknown
     send?: (a: { to: string }) => void
     grant?: (a: { kind: string }) => void
+    canAccept?: (a: { offers: { kind: string }[] }) => unknown
     onEvent?: () => void
     readOnly?: boolean
   } = {}
-  let payload: Payload | undefined
   const key = `site-${++sites}`
   try {
+    mongo = await MongoMemoryReplSet.create({ replSet: { count: 1, storageEngine: 'wiredTiger' }, instanceOpts: [{ dbPath: folder }] })
     const config = await buildConfig({
       secret: 'test-secret-not-for-production',
       telemetry: false,
@@ -54,6 +87,7 @@ export async function startSite(over: Partial<InvitationsOptions> = {}) {
           ],
           canInvite: ({ req, data, operation }) => (rules.canInvite ? rules.canInvite({ req, data, operation }) : (req.user as { staff?: boolean } | null)?.staff === true) as boolean,
           canManage: ({ req, doc }) => (rules.canManage ? rules.canManage({ req, doc }) : (req.user as { staff?: boolean } | null)?.staff === true) as boolean,
+          canAccept: ({ offers }) => (rules.canAccept ? rules.canAccept({ offers }) : true),
           canDelete: ({ req }) => (req.user as { staff?: boolean } | null)?.staff === true && deleteOn.value,
           linkUrl: 'https://club.example/invite',
           send: ({ invitation, url }) => {
@@ -78,7 +112,7 @@ export async function startSite(over: Partial<InvitationsOptions> = {}) {
     })
     payload = await getPayload({ config, key })
   } catch (error) {
-    await mongo.stop()
+    await stop().catch(() => undefined)
     throw error
   }
   const deleteOn = { value: false }
@@ -155,9 +189,7 @@ export async function startSite(over: Partial<InvitationsOptions> = {}) {
     login,
     call,
     gqlReq,
-    stop: async () => {
-      await p.db?.destroy?.()
-      await mongo.stop()
-    },
+    folder,
+    stop,
   }
 }

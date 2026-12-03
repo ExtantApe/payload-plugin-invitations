@@ -4,7 +4,7 @@ import { commitTransaction, createLocalReq, initTransaction, killTransaction } f
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 
 import { invitations } from '../src/index.js'
-import { startSite, type Site, type U } from './harness.js'
+import { startSite, withSite, type Site, type U } from './harness.js'
 
 let h: Site
 let ann: U // staff
@@ -18,7 +18,7 @@ beforeAll(async () => {
   team = (await h.payload.create({ collection: 'teams', data: { name: 'Pond keepers' } as never })) as never
 })
 afterAll(async () => {
-  await h.stop()
+  await h?.stop()
 })
 beforeEach(() => h.wipe())
 
@@ -153,10 +153,10 @@ describe('who may send, through every route', () => {
   })
 
   it('has no way to send with no canInvite function', async () => {
-    const quiet = await startSite({ canInvite: undefined })
-    const staff = await quiet.make('zed@example.com', { staff: true })
-    expect((await quiet.refused(quiet.invite(staff, {})))?.status).toBe(403)
-    await quiet.stop()
+    await withSite({ canInvite: undefined }, async (quiet) => {
+      const staff = await quiet.make('zed@example.com', { staff: true })
+      expect((await quiet.refused(quiet.invite(staff, {})))?.status).toBe(403)
+    })
   })
 
   it('REST: signed out 401, a non-staff user 403, staff 201', async () => {
@@ -187,12 +187,12 @@ describe('who may send, through every route', () => {
     expect((await h.refused(h.invite(ann, {})))?.status).toBe(403)
     expect((await h.refused(h.invite(null, {}, { overrideAccess: true })))?.message).toMatch(/read-only/)
     h.rules.readOnly = false
-    const off = await startSite({ enabled: false })
-    const staff = await off.make('off@example.com', { staff: true })
-    expect(await off.refused(off.invite(staff, {}))).not.toBeNull()
-    expect((await off.refused(off.invite(null, {}, { overrideAccess: true })))?.message).toMatch(/turned off/)
-    expect(off.sent).toHaveLength(0)
-    await off.stop()
+    await withSite({ enabled: false }, async (off) => {
+      const staff = await off.make('off@example.com', { staff: true })
+      expect(await off.refused(off.invite(staff, {}))).not.toBeNull()
+      expect((await off.refused(off.invite(null, {}, { overrideAccess: true })))?.message).toMatch(/turned off/)
+      expect(off.sent).toHaveLength(0)
+    })
   })
 
   it('refuses a duplicate, over Local, REST and GraphQL', async () => {
@@ -701,6 +701,42 @@ describe('setup mistakes', () => {
     expect(build({ linkUrl: undefined })).toThrow(/linkUrl/)
     expect(build({ linkDays: 0 })).toThrow(/linkDays/)
     expect(build({ linkDays: Number.NaN })).toThrow(/linkDays/)
+  })
+
+  const NOT_FUNCTIONS = [true, false, 'yes', '', 1, 0, null, {}, []]
+
+  it.each(['canInvite', 'canManage', 'canDelete', 'canAccept', 'onEvent', 'senderLabel', 'isReadOnly'])('refuses to start when `%s` is given anything but a function', (name) => {
+    for (const bad of NOT_FUNCTIONS) expect(build({ [name]: bad })).toThrow(new RegExp(`\`${name}\` must be a function, or left out`))
+    expect(build({ [name]: () => true })).not.toThrow()
+    expect(build({ [name]: async () => true })).not.toThrow()
+    expect(build({ [name]: undefined })).not.toThrow()
+  })
+
+  it.each(['allow', 'addressOf'])('refuses to start when `limits.%s` is given anything but a function', (name) => {
+    for (const bad of NOT_FUNCTIONS) expect(build({ limits: { proxies: 1, [name]: bad } })).toThrow(new RegExp(`\`limits\\.${name}\` must be a function, or left out`))
+    expect(build({ limits: { proxies: 1, [name]: () => true } })).not.toThrow()
+    expect(build({ limits: { proxies: 1, [name]: undefined } })).not.toThrow()
+  })
+
+  it.each(['grant', 'send'])('refuses to start when `%s` is given anything but a function', (name) => {
+    for (const bad of [...NOT_FUNCTIONS, undefined]) expect(build({ [name]: bad })).toThrow(new RegExp(`pass \`${name}\``))
+  })
+
+  it('refuses `limits` that is not an object, and names the kind of a wrong value without printing it', () => {
+    for (const bad of [null, true, 'proxies', 1]) expect(build({ limits: bad })).toThrow(/`limits` must be an object/)
+    const message = (() => {
+      try {
+        build({ canInvite: 'zq-a-value-zq' })()
+        return ''
+      } catch (e) {
+        return (e as Error).message
+      }
+    })()
+    expect(message).toMatch(/`canInvite` must be a function, or left out\. It was given a string/)
+    expect(message).not.toContain('zq-a-value-zq')
+    expect(build({ canManage: null })).toThrow(/given null/)
+    expect(build({ canDelete: [] })).toThrow(/given an array/)
+    expect(build({ onEvent: {} })).toThrow(/given an object/)
   })
 
   it('takes only true or false for `enabled`', () => {

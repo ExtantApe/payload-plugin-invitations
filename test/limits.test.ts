@@ -3,7 +3,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 
 import { answerOffer, lookupOffer } from '../src/index.js'
 import { limiterSeam } from '../src/support.js'
-import { startSite, type Site, type U } from './harness.js'
+import { startSite, withSite, type Site, type U } from './harness.js'
 
 let h: Site
 let ann: U
@@ -15,7 +15,7 @@ beforeAll(async () => {
   cam = await h.make('cam@example.com', { staff: true })
 })
 afterAll(async () => {
-  await h.stop()
+  await h?.stop()
 })
 beforeEach(() => h.wipe())
 
@@ -90,13 +90,13 @@ describe('looking up and answering a link', () => {
   })
 
   it('reads the entry its outermost proxy wrote when there are two proxies, and refuses a shorter list', async () => {
-    const two = await startSite({ limits: { proxies: 2, link: { max: 1 } } })
-    const ask = (xff: string) => two.call('/invitations/offer', { body: { token: 'x' }, headers: { 'x-forwarded-for': xff } })
-    expect((await ask('6.6.6.6, 203.0.113.9, 10.0.0.1')).status).toBe(404)
-    expect((await ask('7.7.7.7, 203.0.113.9, 10.0.0.1')).status).toBe(429)
-    expect((await ask('7.7.7.7, 203.0.113.10, 10.0.0.1')).status).toBe(404)
-    expect((await ask('10.0.0.1')).status).toBe(429)
-    await two.stop()
+    await withSite({ limits: { proxies: 2, link: { max: 1 } } }, async (two) => {
+      const ask = (xff: string) => two.call('/invitations/offer', { body: { token: 'x' }, headers: { 'x-forwarded-for': xff } })
+      expect((await ask('6.6.6.6, 203.0.113.9, 10.0.0.1')).status).toBe(404)
+      expect((await ask('7.7.7.7, 203.0.113.9, 10.0.0.1')).status).toBe(429)
+      expect((await ask('7.7.7.7, 203.0.113.10, 10.0.0.1')).status).toBe(404)
+      expect((await ask('10.0.0.1')).status).toBe(429)
+    })
   })
 
   it('lets exactly the limit through when tries overlap between the read and the write', async () => {
@@ -144,13 +144,13 @@ describe('looking up and answering a link', () => {
   })
 
   it('lets the window pass', async () => {
-    const quick = await startSite({ limits: { proxies: 1, link: { max: 1, seconds: 1 } } })
-    const asks = () => quick.call('/invitations/offer', { body: { token: 'x' }, headers: { 'x-forwarded-for': '203.0.113.5' } })
-    expect((await asks()).status).toBe(404)
-    expect((await asks()).status).toBe(429)
-    await new Promise((resolve) => setTimeout(resolve, 1200))
-    expect((await asks()).status).toBe(404)
-    await quick.stop()
+    await withSite({ limits: { proxies: 1, link: { max: 1, seconds: 1 } } }, async (quick) => {
+      const asks = () => quick.call('/invitations/offer', { body: { token: 'x' }, headers: { 'x-forwarded-for': '203.0.113.5' } })
+      expect((await asks()).status).toBe(404)
+      expect((await asks()).status).toBe(429)
+      await new Promise((resolve) => setTimeout(resolve, 1200))
+      expect((await asks()).status).toBe(404)
+    })
   })
 
   it('makes a TTL index so spent rows fall away', async () => {
@@ -214,12 +214,12 @@ describe('every limit fails closed', () => {
   })
 
   it('refuses on a nonsense rule', async () => {
-    const bad = await startSite({ limits: { proxies: 1, link: { max: Number.NaN } } })
-    expect((await bad.call('/invitations/offer', { body: { token: 'x' }, headers: { 'x-forwarded-for': '203.0.113.5' } })).status).toBe(429)
-    await bad.stop()
-    const negative = await startSite({ limits: { proxies: 1, link: { seconds: -5 } } })
-    expect((await negative.call('/invitations/offer', { body: { token: 'x' }, headers: { 'x-forwarded-for': '203.0.113.5' } })).status).toBe(429)
-    await negative.stop()
+    await withSite({ limits: { proxies: 1, link: { max: Number.NaN } } }, async (bad) => {
+      expect((await bad.call('/invitations/offer', { body: { token: 'x' }, headers: { 'x-forwarded-for': '203.0.113.5' } })).status).toBe(429)
+    })
+    await withSite({ limits: { proxies: 1, link: { seconds: -5 } } }, async (negative) => {
+      expect((await negative.call('/invitations/offer', { body: { token: 'x' }, headers: { 'x-forwarded-for': '203.0.113.5' } })).status).toBe(429)
+    })
   })
 })
 
@@ -227,7 +227,7 @@ describe('the host’s own limiter', () => {
   it('is used when given, stores no counters and lets only an exact true through', async () => {
     const asked: [string, string][] = []
     let verdict: unknown = true
-    const own = await startSite({
+    await withSite({
       limits: {
         allow: (name, key) => {
           asked.push([name, key])
@@ -235,27 +235,27 @@ describe('the host’s own limiter', () => {
         },
         addressOf: () => 'host-says-this',
       },
-    })
-    const staff = await own.make('s@example.com', { staff: true })
-    await own.invite(staff, { email: 'dan@example.com' })
-    expect(asked).toEqual([['send', String(staff.id)]])
-    expect((await own.call('/invitations/offer', { body: { token: own.sent[0]!.token } })).status).toBe(200)
-    expect(asked[1]).toEqual(['link', 'host-says-this'])
-    expect(own.payload.collections['invitations-limits' as never]).toBeUndefined()
-    for (const no of [false, 'true', 1, undefined, null]) {
-      verdict = no
+    }, async (own) => {
+      const staff = await own.make('s@example.com', { staff: true })
+      await own.invite(staff, { email: 'dan@example.com' })
+      expect(asked).toEqual([['send', String(staff.id)]])
+      expect((await own.call('/invitations/offer', { body: { token: own.sent[0]!.token } })).status).toBe(200)
+      expect(asked[1]).toEqual(['link', 'host-says-this'])
+      expect(own.payload.collections['invitations-limits' as never]).toBeUndefined()
+      for (const no of [false, 'true', 1, undefined, null]) {
+        verdict = no
+        expect((await own.call('/invitations/offer', { body: { token: own.sent[0]!.token } })).status).toBe(429)
+        expect((await own.refused(own.invite(staff, { email: 'x@example.com' })))?.status).toBe(429)
+      }
+      verdict = Promise.reject(new Error('limiter down'))
+      ;(verdict as Promise<unknown>).catch(() => undefined)
       expect((await own.call('/invitations/offer', { body: { token: own.sent[0]!.token } })).status).toBe(429)
-      expect((await own.refused(own.invite(staff, { email: 'x@example.com' })))?.status).toBe(429)
-    }
-    verdict = Promise.reject(new Error('limiter down'))
-    ;(verdict as Promise<unknown>).catch(() => undefined)
-    expect((await own.call('/invitations/offer', { body: { token: own.sent[0]!.token } })).status).toBe(429)
-    await own.stop()
+    })
   })
 
   it('can read the address its own way, and a reader that throws or returns nothing refuses the try', async () => {
     let mode: 'header' | 'throw' | 'nothing' = 'header'
-    const odd = await startSite({
+    await withSite({
       limits: {
         link: { max: 1 },
         addressOf: (r) => {
@@ -263,17 +263,17 @@ describe('the host’s own limiter', () => {
           return mode === 'nothing' ? undefined : (r.headers.get('x-client') ?? undefined)
         },
       },
+    }, async (odd) => {
+      const ask = (client: string) => odd.call('/invitations/offer', { body: { token: 'x' }, headers: { 'x-client': client, 'x-forwarded-for': '9.9.9.9' } })
+      expect((await ask('a')).status).toBe(404)
+      expect((await ask('a')).status).toBe(429)
+      expect((await ask('b')).status).toBe(404)
+      mode = 'throw'
+      expect((await ask('c')).status).toBe(429)
+      mode = 'nothing'
+      expect((await ask('d')).status).toBe(429)
+      mode = 'header'
+      expect((await ask('c')).status).toBe(404)
     })
-    const ask = (client: string) => odd.call('/invitations/offer', { body: { token: 'x' }, headers: { 'x-client': client, 'x-forwarded-for': '9.9.9.9' } })
-    expect((await ask('a')).status).toBe(404)
-    expect((await ask('a')).status).toBe(429)
-    expect((await ask('b')).status).toBe(404)
-    mode = 'throw'
-    expect((await ask('c')).status).toBe(429)
-    mode = 'nothing'
-    expect((await ask('d')).status).toBe(429)
-    mode = 'header'
-    expect((await ask('c')).status).toBe(404)
-    await odd.stop()
   })
 })
