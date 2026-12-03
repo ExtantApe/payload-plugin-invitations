@@ -106,6 +106,13 @@ export const ALREADY_WAITING = 'A waiting invitation already exists for this add
 export const isTransactionId = (value: unknown): value is string | number => (typeof value === 'string' && value !== '') || typeof value === 'number'
 
 /**
+ * What a send or a withdrawal reads when its request carries no transaction and the host hasn't passed
+ * `allowNoTransactions: true`. It names no record and no address.
+ */
+export const NO_TRANSACTION =
+  'This write has no database transaction, so it was refused and nothing was changed. Sending and withdrawing an invitation each need one. Leave out `disableTransaction` and check that the database still gives transactions, or pass `allowNoTransactions: true` to the plugin to allow these writes without one.'
+
+/**
  * A write that lost to another write on the same record inside a transaction, as MongoDB reports it (code 112). MongoDB
  * puts its retry label, TransientTransactionError, on this error and on others too, such as a write that arrives while
  * the replica set changes its primary. Only the code is read here, so those others are never taken for a lost write.

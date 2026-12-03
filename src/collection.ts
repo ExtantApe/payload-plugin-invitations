@@ -2,7 +2,7 @@ import type { CollectionAfterChangeHook, CollectionAfterReadHook, CollectionBefo
 
 import { keyedHash, newToken } from './crypto.js'
 import { answerEndpoint, offerEndpoint } from './answer.js'
-import { ALREADY_WAITING, allowTry, closedKey, emit, exactlyTrue, idOf, isReadOnly, isTaken, isTransactionId, isWriteConflict, refuse, secretOf, toInvitation, withdrawSeam } from './support.js'
+import { ALREADY_WAITING, NO_TRANSACTION, allowTry, closedKey, emit, exactlyTrue, idOf, isReadOnly, isTaken, isTransactionId, isWriteConflict, refuse, secretOf, toInvitation, withdrawSeam } from './support.js'
 import type { Invitation, Resolved } from './types.js'
 
 /** The plain token on its way from the save to `send`, kept beside the request and never on it. */
@@ -49,6 +49,11 @@ export function invitationsCollection(r: Resolved): CollectionConfig {
   const beforeChange: CollectionBeforeChangeHook = async ({ data, operation, originalDoc, req }) => {
     if (!enabled && operation === 'create') throw refuse('Invitations are turned off.')
     if (isReadOnly(req, r)) throw refuse('This session is read-only.')
+    // A send and a withdrawal each need the request's transaction: the email waits for its commit, and a withdrawal's two
+    // writes are undone together. The startup check can't promise one for every request. The Local API can pass
+    // `disableTransaction: true`, and a database can stop giving transactions later. Such a write is refused here, before
+    // anything is read, counted or written, unless the host has said it accepts writes without one.
+    if (o.allowNoTransactions !== true && !isTransactionId(await req.transactionID)) throw refuse(NO_TRANSACTION, 500)
     const now = new Date()
 
     if (operation === 'update') {
@@ -61,7 +66,7 @@ export function invitationsCollection(r: Resolved): CollectionConfig {
       await withdrawSeam.beforeWrite?.()
       // The withdrawal itself is one conditional write: it lands only while the record still waits. The check above read the
       // record a moment ago, and an answer may have spent the link since. Without this, Payload's own write by id would turn
-      // an answered invitation into a withdrawn one. With no transaction the write matches nothing. Inside one the database
+      // an answered invitation into a withdrawn one. With no transaction, on a host that allows that, the write matches nothing. Inside one the database
       // reports a conflict. Both are the same 409, and nothing is changed.
       let won: unknown
       try {
@@ -183,8 +188,10 @@ export function invitationsCollection(r: Resolved): CollectionConfig {
       const invitation = toInvitation(doc)
       // The email goes out once the save is certain. Inside a transaction, Payload's own or the host's, that is after the
       // commit, and a rollback sends nothing. `later` is the request without the finished transaction. With no transaction
-      // the save is already in the database, so the email goes out here. A database without transactions can leave a
-      // pending null or an empty object as the request's transaction id, and neither one counts as a transaction.
+      // the save is already in the database, so the email goes out here. Only a host that passed `allowNoTransactions: true`
+      // gets that far, because the hook before the save refuses a send with no transaction for everyone else. A database
+      // without transactions can leave a pending null or an empty object as the request's transaction id, and neither one
+      // counts as a transaction.
       const deliver = async (later: PayloadRequest) => {
         let what = 'sent'
         try {

@@ -56,6 +56,8 @@ describe('reading the offer', () => {
     expect(h.grants).toHaveLength(0)
     expect((await h.raw('invitations')).join()).toContain('"status":"pending"')
     const local = await lookupOffer(await req(), token)
+    // On a site with one copy of the plugin, naming its collection gives the same answer as leaving it out.
+    expect(await lookupOffer(await req(), token, 'invitations')).toEqual(local)
     expect(local).toMatchObject({ ok: true })
   })
 
@@ -402,41 +404,58 @@ describe('two answers at the same moment', () => {
 
 describe('a withdrawal that overlaps an answer', () => {
   type Out = { status: number | undefined; text: string }
-  const ways: [string, boolean, (id: unknown) => Promise<Out>][] = [
+  // A second site whose host has said it accepts writes with no transaction. A withdrawal with none is refused anywhere else.
+  let open: Site
+  let openAnn: U
+  beforeAll(async () => {
+    open = await startSite({ allowNoTransactions: true, limits: { link: { max: 10_000 }, send: { max: 10_000 } } })
+    openAnn = await open.make('ann@example.com', { staff: true, nick: 'Ann' })
+    await open.make('dan@example.com')
+  })
+  afterAll(async () => {
+    await open?.stop()
+  })
+  const main = () => ({ s: h, staff: ann })
+  const allowing = () => ({ s: open, staff: openAnn })
+  const ways: [string, boolean, () => { s: Site; staff: U }, (s: Site, staff: U, id: unknown) => Promise<Out>][] = [
     [
       'through the Local API inside Payload’s transaction',
       true,
-      async (id) => {
-        const e = await h.refused(h.payload.update({ collection: 'invitations' as never, id: id as never, data: { status: 'withdrawn' } as never, user: h.as(ann), overrideAccess: false }))
+      main,
+      async (s, staff, id) => {
+        const e = await s.refused(s.payload.update({ collection: 'invitations' as never, id: id as never, data: { status: 'withdrawn' } as never, user: s.as(staff), overrideAccess: false }))
         return { status: e ? e.status : 200, text: e?.message ?? '' }
       },
     ],
     [
-      'through the Local API with no transaction',
+      'through the Local API with no transaction, on a site that allows that',
       false,
-      async (id) => {
-        const e = await h.refused(h.payload.update({ collection: 'invitations' as never, id: id as never, data: { status: 'withdrawn' } as never, user: h.as(ann), overrideAccess: false, disableTransaction: true }))
+      allowing,
+      async (s, staff, id) => {
+        const e = await s.refused(s.payload.update({ collection: 'invitations' as never, id: id as never, data: { status: 'withdrawn' } as never, user: s.as(staff), overrideAccess: false, disableTransaction: true }))
         return { status: e ? e.status : 200, text: e?.message ?? '' }
       },
     ],
     [
       'over REST',
       true,
-      async (id) => {
-        const res = await h.call(`/invitations/${id}`, { method: 'PATCH', body: { status: 'withdrawn' }, token: await h.login('ann@example.com') })
+      main,
+      async (s, _staff, id) => {
+        const res = await s.call(`/invitations/${id}`, { method: 'PATCH', body: { status: 'withdrawn' }, token: await s.login('ann@example.com') })
         return { status: res.status, text: res.text }
       },
     ],
   ]
 
-  it.each(ways)('is refused with a 409 and leaves the granted invitation as it was, %s, four rounds', async (_name, inTransaction, withdraw) => {
-    const db = h.payload.db as unknown as { beginTransaction: (...a: unknown[]) => Promise<unknown> }
+  it.each(ways)('is refused with a 409 and leaves the granted invitation as it was, %s, four rounds', async (_name, inTransaction, site, withdraw) => {
+    const { s, staff } = site()
+    const db = s.payload.db as unknown as { beginTransaction: (...a: unknown[]) => Promise<unknown> }
     const begin = db.beginTransaction
     for (let round = 0; round < 4; round++) {
-      await h.wipe()
-      const made = await h.invite(ann, { email: 'dan@example.com', offers: [{ kind: 'member' }] })
-      const token = h.sent[0]!.token
-      h.events.length = 0
+      await s.wipe()
+      const made = await s.invite(staff, { email: 'dan@example.com', offers: [{ kind: 'member' }] })
+      const token = s.sent[0]!.token
+      s.events.length = 0
       // Hold the withdrawal after it has read the waiting record and passed its check, and before it writes.
       let reached!: () => void
       const atWrite = new Promise<void>((resolve) => (reached = resolve))
@@ -454,12 +473,12 @@ describe('a withdrawal that overlaps an answer', () => {
         return begin.apply(db, a)
       }
       try {
-        const pending = withdraw(made.id)
+        const pending = withdraw(s, staff, made.id)
         await Promise.race([atWrite, pending.then((out) => Promise.reject(new Error(`the withdrawal ended before its write: ${out.status}`)))])
         // While it waits, the person answers and the grant goes through.
-        expect(await answerOffer(await req(), { token, accept: [0] })).toEqual({ ok: true, answers: [{ index: 0, kind: 'member', status: 'accepted' }] })
-        expect(h.grants).toHaveLength(1)
-        const afterAnswer = JSON.stringify(await h.stored(made.id))
+        expect(await answerOffer(await createLocalReq({}, s.payload), { token, accept: [0] })).toEqual({ ok: true, answers: [{ index: 0, kind: 'member', status: 'accepted' }] })
+        expect(s.grants).toHaveLength(1)
+        const afterAnswer = JSON.stringify(await s.stored(made.id))
         release()
         const out = await pending
         expect(held).toBe(1)
@@ -468,15 +487,15 @@ describe('a withdrawal that overlaps an answer', () => {
         expect(out.status).toBe(409)
         expect(out.text).toMatch(/stopped waiting before the withdrawal reached it/)
         expect(out.text).not.toMatch(/dan@example/)
-        expect(JSON.stringify(await h.stored(made.id))).toBe(afterAnswer)
-        const row = (await h.stored(made.id))!
+        expect(JSON.stringify(await s.stored(made.id))).toBe(afterAnswer)
+        const row = (await s.stored(made.id))!
         expect(row.status).toBe('answered')
         expect(row.tokenHash ?? null).toBeNull()
         expect(row.liveKey).toBe(`closed:${made.id}`)
         expect(row.answers.map((a: { status: string }) => a.status)).toEqual(['accepted'])
         expect(row.history.map((x: { what: string }) => x.what)).toEqual(['created', 'sent', 'answered', 'offer accepted: member'])
-        expect(h.events.map((e) => e.type)).toEqual(['answered', 'offerAccepted'])
-        expect(h.grants).toHaveLength(1)
+        expect(s.events.map((e) => e.type)).toEqual(['answered', 'offerAccepted'])
+        expect(s.grants).toHaveLength(1)
       } finally {
         withdrawSeam.beforeWrite = undefined
         db.beginTransaction = begin
@@ -485,16 +504,17 @@ describe('a withdrawal that overlaps an answer', () => {
     }
   })
 
-  it('still withdraws a waiting invitation with no transaction, and clears the hash', async () => {
-    const made = await h.invite(ann, { email: 'dan@example.com', offers: [{ kind: 'member' }] })
-    const token = h.sent[0]!.token
-    await h.payload.update({ collection: 'invitations' as never, id: made.id, data: { status: 'withdrawn' } as never, user: h.as(ann), overrideAccess: false, disableTransaction: true })
-    const row = (await h.stored(made.id))!
+  it('still withdraws a waiting invitation with no transaction, on a site that allows that, and clears the hash', async () => {
+    await open.wipe()
+    const made = await open.invite(openAnn, { email: 'dan@example.com', offers: [{ kind: 'member' }] })
+    const token = open.sent[0]!.token
+    await open.payload.update({ collection: 'invitations' as never, id: made.id, data: { status: 'withdrawn' } as never, user: open.as(openAnn), overrideAccess: false, disableTransaction: true })
+    const row = (await open.stored(made.id))!
     expect(row.status).toBe('withdrawn')
     expect(row.tokenHash ?? null).toBeNull()
     expect(row.history.map((x: { what: string }) => x.what)).toEqual(['created', 'sent', 'withdrawn'])
-    expect(await answerOffer(await req(), { token, accept: [0] })).toMatchObject({ ok: false, error: 'invalid' })
-    expect(h.grants).toHaveLength(0)
+    expect(await answerOffer(await createLocalReq({}, open.payload), { token, accept: [0] })).toMatchObject({ ok: false, error: 'invalid' })
+    expect(open.grants).toHaveLength(0)
   })
 })
 

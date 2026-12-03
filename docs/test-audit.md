@@ -2,6 +2,24 @@
 
 Kept by this repo's owning session, per `~/Code/CLAUDE.md`, "Test self-audits". Newest first.
 
+## 2026-12-03: the exported helpers with several copies, a plugin that is off, writes with no transaction
+
+- Promises changed or added: `lookupOffer` and `answerOffer` reach only the collection the caller names, and refuse a call that names none on a site with several copies; a plugin that is off starts without asking the database for a transaction; a send or a withdrawal with no transaction is refused, with nothing written and no email, unless `allowNoTransactions` is `true`; `onEvent` hears `created` inside the transaction.
+- Covered (140 tests, 20 added: 19 in `test/hosts.test.ts`, 1 in `test/sending.test.ts`):
+  - `look a link up only in the collection the caller names`: each copy's link is live in its own collection and a 404 `invalid` in the other.
+  - `answer a link only in the collection the caller names, and leave the other copy’s record as it was`: an answer against the other copy reads 404 `invalid`, both stored records are byte for byte unchanged and no `grant` runs. Then each link is answered in its own copy, and only that copy's record and `grant` change.
+  - `refuse a call that names no collection, say which ones there are, and change nothing`: both helpers, both links. A thrown error with no status that lists the two slugs and holds no token, the records unchanged, no limiter row added, no event, no grant, and both links still live.
+  - `refuse a slug that is no invitation collection, and change nothing`: four wrong slugs, including another collection on the site and `constructor`.
+  - `starts on a database without transactions, asks it for none, and still refuses every send`: a site that is off starts on an adapter with transactions off. Sends read 403 through the Local API, server code and REST, with no row, email or event.
+  - `opens a transaction at startup only when it is turned on` (two tests): a count of the transactions opened while the plugin's startup code runs, 0 when off and 1 when on.
+  - `refuses a send ..., with nothing written, nothing counted and no email` (three tests: the Local API with `disableTransaction: true`, the Local API and REST while the adapter answers null for a new transaction): status 500, the reason, no address in it, no invitation row, no limiter row, no email, no event, and the same send then goes through with a transaction.
+  - `refuses a withdrawal ..., with the record as it was and no email` (the same three ways): status 500, the reason, the stored record byte for byte the same, no email, no event, the link still live, and the same withdrawal then goes through with a transaction.
+  - `allows a send ..., with exactly one email` and `allows a withdrawal ..., and the one email is the send’s` (three ways each, on a site with `allowNoTransactions: true`): one row, one email, the `sent` event and history line, nothing left waiting for a commit, and a withdrawn link that reads as dead.
+  - `tells onEvent of created inside the transaction, so the hook has heard of a save the host then rolls back`: the hook is called before the rollback with the request that carries the open transaction. An audit line written with that request is gone after the rollback, and one written on its own stays.
+  - Changed, not added: the withdrawal that overlaps an answer with no transaction, and the plain withdrawal with no transaction, now run on a second site that passes `allowNoTransactions: true`. On the main site they would be refused. A lookup that names the one collection of a one-copy site is checked against the unnamed call.
+- Gaps added: the 20 tests above. Twelve fail on the previous head: the four on the helpers, two of the three on a plugin that is off (the turned-on case passes there too), and the six refusals.
+- Gaps skipped (and why): a database that really stops giving transactions (it needs a member taken out of a replica set mid-run, and the plugin only reads what `beginTransaction` answers, which the test sets); the refusal through GraphQL and through a bulk update (one hook serves every route, and the Local API and REST are both run); a host hook that drops the transaction after the plugin's check (the host's own doing, and no promise is made); three or more copies (the lookup is by slug, so a third behaves as the second); an answer with no transaction (deliberately allowed, and already covered).
+
 ## 2026-12-03: databases without transactions, a narrower 409, two copies of the plugin
 
 - Promises changed or added: the site refuses to start on a database with no transactions unless `allowNoTransactions` is `true`; with it, a send emails once and records `sent` or `sendFailed`; only a write conflict or a unique-field clash reads as the 409 for a waiting invitation; every copy of the plugin on one database gets that 409.

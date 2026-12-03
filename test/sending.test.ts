@@ -659,7 +659,35 @@ describe('the email and the transaction', () => {
     expect(await h.stored(made.id)).toBeNull()
     expect(h.events.map((e) => e.type)).toEqual(['created'])
     // Nothing is left waiting for that transaction.
-    expect(((h.payload.config.custom as Record<string, any>).invitations.afterCommit.waiting as Map<string, unknown>).size).toBe(0)
+    expect(((h.payload.config.custom as Record<string, any>).invitations.invitations.afterCommit.waiting as Map<string, unknown>).size).toBe(0)
+  })
+
+  it('tells onEvent of `created` inside the transaction, so the hook has heard of a save the host then rolls back', async () => {
+    const r = await inTransaction()
+    const open = r.transactionID
+    expect(typeof open === 'string' || typeof open === 'number').toBe(true)
+    const heard: { type: string; transaction: unknown }[] = []
+    h.rules.onEvent = async (event) => {
+      heard.push({ type: event.type, transaction: await event.req.transactionID })
+      // A made-up audit line written with the event's request, and one written without it.
+      await h.payload.create({ collection: 'teams', data: { name: 'audit line, with the request' } as never, req: event.req })
+      await h.payload.create({ collection: 'teams', data: { name: 'audit line, on its own' } as never })
+    }
+    const lines = async () => (await h.payload.find({ collection: 'teams', where: { name: { like: 'audit line' } }, pagination: false, overrideAccess: true })).docs as unknown as { id: string; name: string }[]
+    try {
+      const made = await h.invite(ann, { email: 'eve@example.com' }, { req: r })
+      // The hook was called before the transaction ended, with the request that carries it.
+      expect(heard).toEqual([{ type: 'created', transaction: open }])
+      await killTransaction(r)
+      expect(await h.stored(made.id)).toBeNull()
+      expect(h.sent).toHaveLength(0)
+      expect(h.events.map((e) => e.type)).toEqual(['created'])
+      // The line written with the event's request went with the rollback. The one written on its own stayed.
+      expect((await lines()).map((t) => t.name)).toEqual(['audit line, on its own'])
+    } finally {
+      delete h.rules.onEvent
+      for (const line of await lines()) await h.payload.delete({ collection: 'teams', id: line.id })
+    }
   })
 
   it('sends once the host commits, and then records it', async () => {

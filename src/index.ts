@@ -116,18 +116,38 @@ function watchSends(payload: { db: unknown }, r: Resolved): void {
   guarded.set(db, slugs)
 }
 
-const resolvedOf =(req: PayloadRequest): Resolved => {
-  const r = (req.payload.config.custom as Record<string, unknown> | undefined)?.[KEY] as Resolved | undefined
-  if (!r) throw new Error('payload-plugin-invitations isn’t installed in this config')
+/**
+ * The copy of the plugin a call is for. Each copy is kept under its collection's slug. With one copy on the site a caller
+ * may leave the slug out. With several, a call that names none is refused, because picking one for the caller would
+ * look a link up in a collection they didn't mean.
+ */
+const resolvedOf = (req: PayloadRequest, collection?: string): Resolved => {
+  const copies = (req.payload.config.custom as Record<string, unknown> | undefined)?.[KEY] as Record<string, Resolved> | undefined
+  const slugs = Object.keys(copies ?? {})
+  if (!copies || slugs.length === 0) throw new Error('payload-plugin-invitations isn’t installed in this config')
+  if (collection === undefined) {
+    if (slugs.length > 1)
+      throw new Error(`payload-plugin-invitations: this site has ${slugs.length} invitation collections (${slugs.join(', ')}), so say which one you mean. Pass its slug as the last argument, for example \`lookupOffer(req, token, '${slugs[0]}')\``)
+    return copies[slugs[0]!]!
+  }
+  const r = typeof collection === 'string' && Object.hasOwn(copies, collection) ? copies[collection] : undefined
+  if (!r) throw new Error(`payload-plugin-invitations: no invitation collection on this site has the slug that was passed. The site has ${slugs.join(', ')}`)
   return r
 }
 
-/** Looks at a link without spending it. For the host's own server code; the same function sits behind `POST <slug>/offer`. */
-export const lookupOffer = (req: PayloadRequest, token: unknown) => lookupInvitation(req, resolvedOf(req), token)
+/**
+ * Looks at a link without spending it. For the host's own server code; the same function sits behind `POST <slug>/offer`.
+ * `collection` is the slug of the invitation collection to look in. It can be left out on a site with one copy of the plugin.
+ */
+export const lookupOffer = async (req: PayloadRequest, token: unknown, collection?: string) => lookupInvitation(req, resolvedOf(req, collection), token)
 
-/** Answers a link: `accept` lists the offers taken by position, and an empty list declines them all. The same function sits behind `POST <slug>/answer`. */
-export const answerOffer = (req: PayloadRequest, input: { token?: unknown; accept?: unknown }): Promise<InviteResult<{ answers: OfferAnswer[] }>> =>
-  answerInvitation(req, resolvedOf(req), input)
+/**
+ * Answers a link: `accept` lists the offers taken by position, and an empty list declines them all. The same function sits
+ * behind `POST <slug>/answer`. `collection` is the slug of the invitation collection the link belongs to. It can be left out
+ * on a site with one copy of the plugin.
+ */
+export const answerOffer = async (req: PayloadRequest, input: { token?: unknown; accept?: unknown }, collection?: string): Promise<InviteResult<{ answers: OfferAnswer[] }>> =>
+  answerInvitation(req, resolvedOf(req, collection), input)
 
 /**
  * Invitations for Payload. One collection, `invitations` (the slug is an option), and two public endpoints on it:
@@ -176,7 +196,8 @@ export const invitations =
     const graphQL = config.graphQL
     return {
       ...config,
-      custom: { ...config.custom, [KEY]: resolved },
+      // Every copy of the plugin on the site is kept, each under its own slug.
+      custom: { ...config.custom, [KEY]: { ...((config.custom as Record<string, unknown> | undefined)?.[KEY] as Record<string, Resolved> | undefined), [slug]: resolved } },
       graphQL: {
         ...graphQL,
         // Payload puts every field in the GraphQL types, hidden ones too. The two internal keys are taken out before the schema is built.
@@ -188,8 +209,9 @@ export const invitations =
       onInit: async (payload) => {
         await before?.(payload)
         // The email waits for the save's commit, so a rolled-back save sends nothing. A database without transactions can't
-        // give that, and the site doesn't start on one unless the host has said it accepts the difference.
-        if (options.allowNoTransactions !== true && !(await hasTransactions(payload)))
+        // give that, and the site doesn't start on one unless the host has said it accepts the difference. A plugin that is
+        // turned off sends nothing, so it asks nothing of the database.
+        if (options.enabled !== false && options.allowNoTransactions !== true && !(await hasTransactions(payload)))
           throw new Error(
             'payload-plugin-invitations: this database has no transactions, and the plugin waits for a save to commit before it emails the link. Turn transactions on (MongoDB needs a replica set, and `transactionOptions` must not be false), or pass `allowNoTransactions: true` to have the email sent straight after the save',
           )

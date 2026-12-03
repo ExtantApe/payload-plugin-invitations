@@ -111,8 +111,9 @@ export type InvitationsOptions = {
   /**
    * Lets the site start on a database that has no transactions, such as a MongoDB that isn't a replica set, or an adapter
    * with transactions turned off. Default false, and the site refuses to start there. With `true` the email goes out
-   * straight after the save, and a failure later in the same request undoes neither the save nor the email. Only `true`
-   * or `false` is taken.
+   * straight after the save, and a failure later in the same request undoes neither the save nor the email. The same
+   * option decides a single send or withdrawal whose request carries no transaction, such as a Local API call with
+   * `disableTransaction: true`: refused with a 500 by default, let through with `true`. Only `true` or `false` is taken.
    */
   allowNoTransactions?: boolean
   /** The key for hashing tokens. Default: Payload's own secret. Changing it ends every waiting link. */

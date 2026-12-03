@@ -64,7 +64,7 @@ export async function startSite(over: Partial<InvitationsOptions> = {}, host: Ho
     send?: (a: { to: string }) => void
     grant?: (a: { kind: string }) => void
     canAccept?: (a: { offers: { kind: string }[] }) => unknown
-    onEvent?: () => void
+    onEvent?: (event: InvitationEvent) => void | Promise<void>
     readOnly?: boolean
   } = {}
   const key = `site-${++sites}`
@@ -104,9 +104,10 @@ export async function startSite(over: Partial<InvitationsOptions> = {}, host: Ho
             rules.grant?.({ kind: offer.kind })
             grants.push({ kind: offer.kind, user: String(user.id), invitation: String(invitation.id) })
           },
-          onEvent: ({ req: _req, ...rest }) => {
+          onEvent: (event) => {
+            const { req: _req, ...rest } = event
             events.push(rest)
-            rules.onEvent?.()
+            return rules.onEvent?.(event)
           },
           senderLabel: (u) => (u.nick as string | undefined) ?? undefined,
           isReadOnly: () => rules.readOnly === true,
