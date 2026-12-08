@@ -64,7 +64,7 @@ export async function startSite(over: Partial<InvitationsOptions> = {}, host: Ho
     canManage?: (a: { req: PayloadRequest; doc: unknown }) => unknown
     send?: (a: { to: string }) => void
     grant?: (a: { kind: string }) => void
-    canAccept?: (a: { offers: { kind: string }[]; user?: unknown }) => unknown
+    canAccept?: (a: { offers: { kind: string }[]; user?: unknown; invitation?: Record<string, unknown> }) => unknown
     onEvent?: (event: InvitationEvent) => void | Promise<void>
     readOnly?: boolean
   } = {}
@@ -94,7 +94,7 @@ export async function startSite(over: Partial<InvitationsOptions> = {}, host: Ho
           ],
           canInvite: ({ req, data, operation }) => (rules.canInvite ? rules.canInvite({ req, data, operation }) : (req.user as { staff?: boolean } | null)?.staff === true) as boolean,
           canManage: ({ req, doc }) => (rules.canManage ? rules.canManage({ req, doc }) : (req.user as { staff?: boolean } | null)?.staff === true) as boolean,
-          canAccept: ({ offers, user }) => (rules.canAccept ? rules.canAccept({ offers, user }) : true),
+          canAccept: ({ offers, user, invitation }) => (rules.canAccept ? rules.canAccept({ offers, user, invitation }) : true),
           canDelete: ({ req }) => (req.user as { staff?: boolean } | null)?.staff === true && deleteOn.value,
           linkUrl: 'https://club.example/invite',
           send: (args) => {

@@ -291,6 +291,19 @@ describe('claiming with a code', () => {
     expect(h.grants).toHaveLength(0)
   })
 
+  it('hands canAccept an invitation with no hash or key in it, the same object grant then gets', async () => {
+    await two(h, ann)
+    const seen: string[][] = []
+    h.rules.canAccept = ({ invitation }) => {
+      seen.push(Object.keys(invitation ?? {}))
+      return true
+    }
+    expect((await claim(h, { code: h.sent[0]!.code, accept: [0] }, { token: await h.login('cat@example.com') })).status).toBe(200)
+    expect(seen).toHaveLength(1)
+    expect(seen[0]!).toContain('offers')
+    expect(seen[0]!.filter((k) => /hash|key/i.test(k))).toEqual([])
+  })
+
   it('declines everything with an empty list and grants nothing', async () => {
     const made = await two(h, ann)
     const res = await claim(h, { code: h.sent[0]!.code, accept: [] }, { token: await h.login('cat@example.com') })

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased (0.2.0)
+
+**Security release: no. Host action: none unless you turn codes on.**
+
+- Invitation codes beside the emailed link, off unless you pass `codes: {}` (K931). Every new invitation then also gets a 36-letter code with 130 random bits in its secret part, stored only as two keyed hashes and handed to `send` once as `code`. New endpoints `POST code` (a look-up that spends nothing on a right code), `POST claim` (signed in, answers for that account in one conditional write; signed out with `email`, asks the person to sign in and writes nothing) and `POST reissue` (staff or the sender; new code and link, old ones stop at once), and `lookupCode`, `claimCode` and `reissueCode` for server code. A code has no end date unless `codes.lifetimeDays` is set. New limits `code` (10 an hour per address) and `codeDaily` (20 a day per code) pause tries and never end an invitation. The sender can't claim their own invitation. A refused or paused claim leaves the record and the events exactly as they were. New event `codeReissued`, `via: 'code'` on answer events, `operation: 'reissue'` for `canInvite`, and `hasCode` and `codeExpires` on the record. With codes off nothing changes, and the link's answers are as they were. Tested: 177 tests on an in-memory MongoDB replica set, 37 of them new, with 28 guards each taken out in turn, and a test fails for every one (`docs/test-audit.md`). Not tested: a real mail service, a real proxy, a host's own limiter in production, a database other than MongoDB, a browser, and a person typing a code from a card.
+
 ## 0.1.0 (2026-12-03)
 
 **Security release: no (first release). Host action: none.**
