@@ -60,7 +60,7 @@ export async function startSite(over: Partial<InvitationsOptions> = {}, host: Ho
   const events: Omit<InvitationEvent, 'req'>[] = []
   const grants: { kind: string; user: string; invitation: string }[] = []
   const rules: {
-    canInvite?: (a: { req: PayloadRequest; data: Record<string, unknown>; operation: 'create' | 'withdraw' }) => unknown
+    canInvite?: (a: { req: PayloadRequest; data: Record<string, unknown>; operation: 'create' | 'withdraw' | 'reissue' }) => unknown
     canManage?: (a: { req: PayloadRequest; doc: unknown }) => unknown
     send?: (a: { to: string }) => void
     grant?: (a: { kind: string }) => void

@@ -97,7 +97,7 @@ describe('making and sending a code', () => {
 
   it('never logs the code, on any path', async () => {
     const logger = h.payload.logger as unknown as Record<string, (...a: unknown[]) => unknown>
-    const spies = ['info', 'warn', 'error', 'debug', 'trace', 'fatal'].filter((m) => typeof logger[m] === 'function').map((m) => vi.spyOn(logger as never, m as never))
+    const spies = ['info', 'warn', 'error', 'debug', 'trace', 'fatal'].filter((m) => typeof logger[m] === 'function').map((m) => vi.spyOn(logger, m))
     try {
       h.rules.onEvent = () => {
         throw new Error('audit is down')
@@ -164,7 +164,7 @@ describe('how long a code lasts', () => {
     const seen = await look(h, code)
     expect(seen.status).toBe(200)
     expect(seen.json.offer.expires).toBeNull()
-    const staffRead = (await h.payload.findByID({ collection: 'invitations' as never, id: made.id, user: h.as(ann), overrideAccess: false })) as { status: string }
+    const staffRead = (await h.payload.findByID({ collection: 'invitations' as never, id: made.id, user: h.as(ann), overrideAccess: false })) as unknown as { status: string }
     expect(staffRead.status).toBe('pending')
     expect((await claim(h, { code, accept: [0] }, { token: await h.login('cat@example.com') })).status).toBe(200)
   })
@@ -196,7 +196,7 @@ describe('how long a code lasts', () => {
       expect((await s.call('/invitations/offer', { body: { token } })).status).toBe(200)
       // Both run out: the record reads expired.
       await s.payload.db.updateOne({ collection: 'invitations' as never, id: made.id, data: { expires: new Date(Date.now() - 1000).toISOString() } })
-      expect(((await s.payload.findByID({ collection: 'invitations' as never, id: made.id, user: s.as(staff), overrideAccess: false })) as { status: string }).status).toBe('expired')
+      expect(((await s.payload.findByID({ collection: 'invitations' as never, id: made.id, user: s.as(staff), overrideAccess: false })) as unknown as { status: string }).status).toBe('expired')
     })
   })
 
@@ -660,7 +660,9 @@ describe('the inviter sees nothing different', () => {
   it('leaves the record and the events exactly as they were when canAccept refuses the account that claims', async () => {
     const made = await two(h, ann)
     const token = await h.login('ann@example.com')
-    const staffBefore = (await h.call(`/invitations/${made.id}`, { method: 'GET', token })).text
+    // The `sent` history line is written without a row id, and Payload makes up a fresh one on each read, so row ids are left out.
+    const staffRead = async () => (await h.call(`/invitations/${made.id}`, { method: 'GET', token })).text.replace(/"id":"[0-9a-f]{24}"\}/g, '}')
+    const staffBefore = await staffRead()
     const before = await snapshot(h, made.id)
     h.events.length = 0
     h.rules.canAccept = () => false
@@ -668,7 +670,7 @@ describe('the inviter sees nothing different', () => {
     expect(res.status).toBe(403)
     expect(res.json.error).toBe('not-allowed')
     expect(await snapshot(h, made.id)).toBe(before)
-    expect((await h.call(`/invitations/${made.id}`, { method: 'GET', token })).text).toBe(staffBefore)
+    expect(await staffRead()).toBe(staffBefore)
     expect(h.events).toEqual([])
     expect(h.grants).toHaveLength(0)
     // The code still works for an account the host allows.
