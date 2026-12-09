@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (0.2.0)
+## 0.2.0 (2026-12-09)
 
 **Security release: no. Host action: none unless you turn codes on.**
 

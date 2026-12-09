@@ -1,6 +1,6 @@
 {
   "name": "@extantape/payload-plugin-invitations",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Invitations for Payload: invite people by an emailed link that works once, with hashed tokens, expiry, withdrawal, an answer the person confirms, limits that fail closed and audit hooks.",
   "keywords": [
     "payload",
