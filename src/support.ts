@@ -181,6 +181,9 @@ export async function tryOutcome(req: PayloadRequest, r: Resolved, name: LimitNa
     const rule = { ...DEFAULTS[name], ...(r.options.limits?.[name] ?? {}) }
     if (!Number.isFinite(rule.max) || !Number.isFinite(rule.seconds) || rule.max < 0 || rule.seconds <= 0) return 'broken'
     const max = Math.floor(rule.max)
+    // A rule that allows no try at all counts as broken, so it refuses everything. Read as a full count, it would pause
+    // the code's wrong tries and let the right code through, which isn't what a host who set zero meant.
+    if (max < 1) return 'broken'
     const payload = req.payload
     const collection = r.limitsSlug as never
     const key = keyedHash(secretOf(req, r), 'limit', `${name}:${subject}`)

@@ -2,6 +2,15 @@
 
 Kept by this repo's owning session, per `~/Code/CLAUDE.md`, "Test self-audits". Newest first.
 
+## 2026-12-08: the review of PR 5 (K1168)
+
+- Promise added: a `codeDaily` rule that is nonsense or allows fewer than one try, and a counter whose insert fails for any reason but a taken slot, refuse every code, the right one too.
+- Covered (192 tests, 2 added in `test/codes.test.ts`, committed failing before the fix):
+  - `refuses the right code when the counter’s insert fails for any reason but a taken slot`: the address try's insert goes through and the per-code try's insert throws a plain error, once for a look-up and once for a claim. Both read 429, the record is unchanged, and the code looks up again once the database is back.
+  - `refuses every code, the right one too, when the per-code rule is nonsense or allows fewer than one try`: `max` NaN, -1, 0 and 0.5, `seconds` 0, -5 and NaN, each for a look-up and a claim. `max: 0` failed before the fix.
+- Mutation checks, `test/codes.test.ts` run each time, a test failed each time: `if (!isTaken(error)) return 'broken'` changed to `'full'`; the nonsense-rule check returning `'full'`; the new `max < 1` check taken out.
+- Gaps skipped: none new.
+
 ## 2026-12-08: the right code gets through a pause (K1168)
 
 - Promise changed: a code paused by its daily count lets the whole right code of a live invitation through, for a look-up and a signed-in claim. Wrong and made-up codes keep the pause answer (429), dead ones 404. A signed-out claim reads 429 while paused. A counter that can't be read still refuses.

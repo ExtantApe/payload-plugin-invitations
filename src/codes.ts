@@ -78,8 +78,9 @@ const READ_ONLY = 'This session is read-only, so nothing was changed.'
 /**
  * A code that matched in full. Its two tries can be given back: once the whole code matches, every path gives back the
  * try against the code, so nobody who knows its first part can count what happened to it, such as a claim refused for an
- * account the host holds back. The one exception is a signed-out claim with the wrong address, which keeps both tries
- * spent, so guessing someone's address with a known code stays limited per code and per network address.
+ * account the host holds back. There are two exceptions, both signed out: a claim with the wrong address keeps both tries
+ * spent, and a claim while the code is paused keeps its address try spent (it took none against the code). Guessing
+ * someone's address with a known code stays limited per code and per network address.
  */
 type Found = { raw: Record<string, unknown>; hash: string; paused: boolean; giveBackCode: () => Promise<void>; giveBackAddress: () => Promise<void> }
 
@@ -181,10 +182,12 @@ export async function claimCodeInvitation(req: PayloadRequest, r: Resolved, inpu
     const found = await findCode(req, r, input.code)
     if (refused(found)) return found
     const { raw, hash } = found
-    // The whole code matched. Its tries come back on every path but one: a signed-out claim with the wrong address keeps
-    // both spent, so guessing an address with a known code is limited per code and per network address.
-    // While the code is paused, a signed-out claim reads the pause answer even with the right code. It would only check an
-    // address, and letting it through would let a code holder test addresses past the code's daily count.
+    // The whole code matched. Its tries come back on every path but two, both signed out:
+    // - while the code is paused, a signed-out claim reads the pause answer even with the right code, and its address try
+    //   stays spent (a paused code took no try of its own). It would only check an address, and letting it through would let
+    //   a code holder test addresses past the code's daily count.
+    // - a signed-out claim with the wrong address keeps both tries spent, so guessing an address with a known code is
+    //   limited per code and per network address.
     if (!signedIn && found.paused) return pause(req, r)
     if (!signedIn && String(raw.email ?? '').toLowerCase() !== email) return DEAD as never
     await found.giveBackCode()
