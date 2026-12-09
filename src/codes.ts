@@ -5,7 +5,7 @@ import { commitTransaction, initTransaction, killTransaction, type Endpoint, typ
 import { BAD_CHOICE, NOT_ALLOWED, NO_ADDRESS, bodyOf, chosenOf, fail, offerOf, reply, spendAndGrant, type InviteResult, type OfferAnswer } from './answer.js'
 import { keyedHash, newToken, sameHash } from './crypto.js'
 import { queueSend } from './send.js'
-import { NO_TRANSACTION, addressOf, codeInDate, codeInDateWhere, emit, exactlyTrue, idOf, isReadOnly, isTransactionId, isWaiting, isWriteConflict, secretOf, takeTry, toInvitation, waitingWhere } from './support.js'
+import { NO_TRANSACTION, addressOf, codeInDate, codeInDateWhere, emit, exactlyTrue, idOf, isReadOnly, isTransactionId, isWaiting, isWriteConflict, secretOf, takeTry, toInvitation, tryOutcome, waitingWhere } from './support.js'
 import type { Account, Resolved } from './types.js'
 
 /**
@@ -81,7 +81,7 @@ const READ_ONLY = 'This session is read-only, so nothing was changed.'
  * account the host holds back. The one exception is a signed-out claim with the wrong address, which keeps both tries
  * spent, so guessing someone's address with a known code stays limited per code and per network address.
  */
-type Found = { raw: Record<string, unknown>; hash: string; giveBackCode: () => Promise<void>; giveBackAddress: () => Promise<void> }
+type Found = { raw: Record<string, unknown>; hash: string; paused: boolean; giveBackCode: () => Promise<void>; giveBackAddress: () => Promise<void> }
 
 /**
  * Finds the waiting invitation for a code, counting the try before anything is checked. In order: the try from this
@@ -107,18 +107,31 @@ async function findCode(req: PayloadRequest, r: Resolved, input: unknown): Promi
   const key = keyedHash(secret, 'code-key', parsed.selector)
   // The try against the code is counted on the hash of its first part before the record is looked up, whether or not a
   // record has it. A made-up code pauses the same way as a real one, and both do the same work up to here.
-  const byCode = await takeTry(req, r, 'codeDaily', key)
-  if (!byCode) {
-    // A paused code names no invitation, so the audit trail can't tell which one is being tried.
-    await emit(req, r, { type: 'limitHit', invitation: null, limit: 'codeDaily', reason: 'limit' })
-    return fail(429, 'rate-limited', TOO_MANY)
-  }
+  const byCode = await tryOutcome(req, r, 'codeDaily', key)
+  // A counter that can't be read refuses, whatever the code.
+  if (byCode === 'broken') return pause(req, r)
   const raw = (await req.payload.db.findOne({ collection: r.slug as never, where: { codeKey: { equals: key } }, req })) as Record<string, unknown> | null
   const hash = keyedHash(secret, 'code', parsed.letters)
   // The whole code is compared even when no record matched, against a stand-in, so that path does the same work.
   const right = sameHash(raw?.codeHash ?? NO_HASH, hash)
-  if (!raw || !right || !sameHash(raw.codeKey, key) || raw.status !== 'pending' || !codeInDate(raw, new Date())) return DEAD
-  return { raw, hash, giveBackCode: byCode, giveBackAddress: byAddress }
+  const live = !!raw && right && sameHash(raw.codeKey, key) && raw.status === 'pending' && codeInDate(raw, new Date())
+  if (byCode === 'full') {
+    // A paused code: the owner's ruling of 2026-12-08, "No, let the right code through". The whole right code of a live
+    // invitation passes, with no try against the code to give back. Anything else reads the pause answer, so before a full
+    // match a made-up code and a real one still read the same.
+    if (!live) return pause(req, r)
+    return { raw: raw!, hash, paused: true, giveBackCode: keepTry, giveBackAddress: byAddress }
+  }
+  if (!live) return DEAD
+  return { raw: raw!, hash, paused: false, giveBackCode: byCode, giveBackAddress: byAddress }
+}
+
+const keepTry = async () => undefined
+
+/** The pause answer. A paused code names no invitation, so the audit trail can't tell which one is being tried. */
+async function pause(req: PayloadRequest, r: Resolved): Promise<InviteResult<never>> {
+  await emit(req, r, { type: 'limitHit', invitation: null, limit: 'codeDaily', reason: 'limit' })
+  return fail(429, 'rate-limited', TOO_MANY)
 }
 
 /** Compared against when no record matched. No keyed hash can equal it, because it isn't hex. */
@@ -170,6 +183,9 @@ export async function claimCodeInvitation(req: PayloadRequest, r: Resolved, inpu
     const { raw, hash } = found
     // The whole code matched. Its tries come back on every path but one: a signed-out claim with the wrong address keeps
     // both spent, so guessing an address with a known code is limited per code and per network address.
+    // While the code is paused, a signed-out claim reads the pause answer even with the right code. It would only check an
+    // address, and letting it through would let a code holder test addresses past the code's daily count.
+    if (!signedIn && found.paused) return pause(req, r)
     if (!signedIn && String(raw.email ?? '').toLowerCase() !== email) return DEAD as never
     await found.giveBackCode()
     await found.giveBackAddress()
