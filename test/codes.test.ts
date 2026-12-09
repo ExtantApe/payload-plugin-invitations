@@ -887,3 +887,56 @@ describe('guards that stand on their own', () => {
     expect(h.events).toEqual([])
   })
 })
+
+describe('a per-code counter that is broken or set to nonsense', () => {
+  it('refuses the right code when the counter’s insert fails for any reason but a taken slot, for a look-up and a claim', async () => {
+    await withSite({ codes: {}, limits: { ...ROOMY, addressOf: () => '198.51.103.1' } }, async (s) => {
+      const staff = await s.make('staff@example.com', { staff: true })
+      await s.make('member@example.com')
+      const made = await s.invite(staff, { email: 'dan@example.com' })
+      const code = s.sent[0]!.code!
+      const token = await s.login('member@example.com')
+      const before = await snapshot(s, made.id)
+      const db = s.payload.db as unknown as { create: (args: { collection?: unknown }) => Promise<unknown> }
+      const create = db.create
+      // The address try's insert goes through. The per-code try's insert, the next one, fails as a broken database would.
+      const breakSecondInsert = () => {
+        let inserts = 0
+        db.create = async (args) => {
+          if (args?.collection === 'invitations-limits' && ++inserts === 2) throw new Error('disk full')
+          return create.call(db, args as never)
+        }
+      }
+      try {
+        breakSecondInsert()
+        expect((await look(s, code)).status).toBe(429)
+        breakSecondInsert()
+        expect((await claim(s, { code, accept: [0] }, { token })).status).toBe(429)
+      } finally {
+        db.create = create
+      }
+      expect(await snapshot(s, made.id)).toBe(before)
+      expect((await look(s, code)).status).toBe(200)
+    })
+  })
+
+  it('refuses every code, the right one too, when the per-code rule is nonsense or allows fewer than one try', async () => {
+    const limits: Record<string, unknown> = { ...ROOMY, addressOf: () => '198.51.103.2' }
+    await withSite({ codes: {}, limits: limits as never }, async (s) => {
+      const staff = await s.make('staff@example.com', { staff: true })
+      await s.make('member@example.com')
+      const made = await s.invite(staff, { email: 'dan@example.com' })
+      const code = s.sent[0]!.code!
+      const token = await s.login('member@example.com')
+      const before = await snapshot(s, made.id)
+      for (const rule of [{ max: Number.NaN }, { max: -1 }, { max: 0 }, { max: 0.5 }, { max: 5, seconds: 0 }, { max: 5, seconds: -5 }, { max: 5, seconds: Number.NaN }]) {
+        limits.codeDaily = rule
+        expect([JSON.stringify(rule), (await look(s, code)).status]).toEqual([JSON.stringify(rule), 429])
+        expect([JSON.stringify(rule), (await claim(s, { code, accept: [0] }, { token })).status]).toEqual([JSON.stringify(rule), 429])
+      }
+      expect(await snapshot(s, made.id)).toBe(before)
+      limits.codeDaily = { max: 5 }
+      expect((await look(s, code)).status).toBe(200)
+    })
+  })
+})
