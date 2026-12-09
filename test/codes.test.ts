@@ -518,7 +518,6 @@ describe('tries and pauses', () => {
     expect((await claim(s, { code, accept: [] }, { token: memberToken, ip: '198.18.0.4' })).status).toBe(403)
     expect((await claim(s, { code, accept: [0], email: 'kid@example.com' }, { ip: '198.18.0.5' })).status).toBe(401)
     expect((await claim(s, { code, accept: [0] }, { token: await s.login('staff@example.com'), ip: '198.18.0.6' })).status).toBe(404)
-    expect((await claim(s, { code, accept: [0], email: 'someone-else@example.com' }, { ip: '198.18.0.7' })).status).toBe(404)
     delete s.rules.canAccept
     expect(await triesLeft(code, 1)).toBe(await triesLeft(s.sent[1]!.code!, 2))
     expect(await triesLeft(code, 3)).toBe(0)
@@ -540,6 +539,40 @@ describe('tries and pauses', () => {
     expect((await look(s, fake, { ip: '192.0.2.202' })).status).toBe(404)
     expect((await look(s, fake, { ip: '192.0.2.203' })).status).toBe(404)
     expect((await look(s, fake, { ip: '192.0.2.204' })).status).toBe(429)
+  })
+
+  it('keeps both tries spent on a signed-out claim with the wrong address, so a code holder can’t guess addresses without limit', async () => {
+    await s.invite(staff, { email: 'dan@example.com' })
+    const code = s.sent[0]!.code!
+    for (let i = 0; i < 3; i++) expect((await claim(s, { code, accept: [0], email: `guess-${i}@example.com` }, { ip: `198.18.1.${i + 1}` })).status).toBe(404)
+    // The code pauses after its daily count, even for the right address from a fresh network address.
+    const paused = await claim(s, { code, accept: [0], email: 'dan@example.com' }, { ip: '198.18.1.50' })
+    expect(paused.status).toBe(429)
+    expect(paused.json.error).toBe('rate-limited')
+  })
+
+  it('keeps the address try spent on a wrong address too', async () => {
+    await s.invite(staff, { email: 'dan@example.com' })
+    await s.invite(staff, { email: 'eve@example.com' })
+    await s.invite(staff, { email: 'fay@example.com' })
+    const [a, b, c] = s.sent.map((x) => x.code!)
+    for (const code of [a, a, b, b]) expect((await claim(s, { code, accept: [0], email: 'wrong@example.com' }, { ip: '198.18.2.1' })).status).toBe(404)
+    expect((await look(s, c, { ip: '198.18.2.1' })).status).toBe(429)
+    expect((await look(s, c, { ip: '198.18.2.2' })).status).toBe(200)
+  })
+
+  it('gives the address try back on a signed-out claim with the right address', async () => {
+    await s.invite(staff, { email: 'dan@example.com' })
+    const code = s.sent[0]!.code!
+    for (let i = 0; i < 6; i++) expect((await claim(s, { code, accept: [0], email: 'dan@example.com' }, { ip: '198.18.3.1' })).status).toBe(401)
+  })
+
+  it('gives the address try back on a signed-in claim that is refused', async () => {
+    await s.invite(staff, { email: 'dan@example.com' })
+    const code = s.sent[0]!.code!
+    const token = await s.login('member@example.com')
+    s.rules.canAccept = () => false
+    for (let i = 0; i < 6; i++) expect((await claim(s, { code, accept: [0] }, { token, ip: '198.18.4.1' })).status).toBe(403)
   })
 
   it('counts reissues against the reissuer’s send limit', async () => {
