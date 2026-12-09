@@ -75,11 +75,17 @@ const TOO_MANY = 'Too many tries just now. Try again later.'
 const SIGN_IN = 'Sign in, or make an account, then enter the code again.'
 const READ_ONLY = 'This session is read-only, so nothing was changed.'
 
-type Found = { raw: Record<string, unknown>; hash: string; giveBack: () => Promise<void> }
+/**
+ * A code that matched in full. Its two tries can be given back: once the whole code matches, every path gives back the
+ * try against the code, so nobody who knows its first part can count what happened to it, such as a claim refused for an
+ * account the host holds back. The address try is given back on every path but one, a signed-out claim with the wrong
+ * address, so that guessing someone's address with a known code stays limited per address.
+ */
+type Found = { raw: Record<string, unknown>; hash: string; giveBackCode: () => Promise<void>; giveBackAddress: () => Promise<void> }
 
 /**
  * Finds the waiting invitation for a code, counting the try before anything is checked. In order: the try from this
- * address, then the record by the code's first part, then the try against that code, then the whole code compared in
+ * address, then the try against the code's first part, then the record by that first part, then the whole code compared in
  * constant time. Every try is counted before the code is known to be right, so a guess never goes uncounted. A try with
  * no address, or a counter that can't be read, is refused.
  */
@@ -99,25 +105,24 @@ async function findCode(req: PayloadRequest, r: Resolved, input: unknown): Promi
   if (!parsed) return DEAD
   const secret = secretOf(req, r)
   const key = keyedHash(secret, 'code-key', parsed.selector)
-  const raw = (await req.payload.db.findOne({ collection: r.slug as never, where: { codeKey: { equals: key } }, req })) as Record<string, unknown> | null
-  if (!raw || !sameHash(raw.codeKey, key) || raw.status !== 'pending' || !codeInDate(raw, new Date())) return DEAD
+  // The try against the code is counted on the hash of its first part before the record is looked up, whether or not a
+  // record has it. A made-up code pauses the same way as a real one, and both do the same work up to here.
   const byCode = await takeTry(req, r, 'codeDaily', key)
   if (!byCode) {
     // A paused code names no invitation, so the audit trail can't tell which one is being tried.
     await emit(req, r, { type: 'limitHit', invitation: null, limit: 'codeDaily', reason: 'limit' })
     return fail(429, 'rate-limited', TOO_MANY)
   }
+  const raw = (await req.payload.db.findOne({ collection: r.slug as never, where: { codeKey: { equals: key } }, req })) as Record<string, unknown> | null
   const hash = keyedHash(secret, 'code', parsed.letters)
-  if (!sameHash(raw.codeHash, hash)) return DEAD
-  return {
-    raw,
-    hash,
-    giveBack: async () => {
-      await byCode()
-      await byAddress()
-    },
-  }
+  // The whole code is compared even when no record matched, against a stand-in, so that path does the same work.
+  const right = sameHash(raw?.codeHash ?? NO_HASH, hash)
+  if (!raw || !right || !sameHash(raw.codeKey, key) || raw.status !== 'pending' || !codeInDate(raw, new Date())) return DEAD
+  return { raw, hash, giveBackCode: byCode, giveBackAddress: byAddress }
 }
+
+/** Compared against when no record matched. No keyed hash can equal it, because it isn't hex. */
+const NO_HASH = 'z'.repeat(64)
 
 const refused = (found: Found | InviteResult<never>): found is InviteResult<never> => 'ok' in found
 
@@ -134,7 +139,8 @@ export async function lookupCodeInvitation(
   try {
     const found = await findCode(req, r, code)
     if (refused(found)) return found
-    await found.giveBack()
+    await found.giveBackCode()
+    await found.giveBackAddress()
     const ends = found.raw.codeExpires
     return { ok: true, offer: await offerOf(req, r, found.raw, ends === null || ends === undefined ? null : new Date(String(ends)).toISOString()) }
   } catch {
@@ -162,10 +168,14 @@ export async function claimCodeInvitation(req: PayloadRequest, r: Resolved, inpu
     const found = await findCode(req, r, input.code)
     if (refused(found)) return found
     const { raw, hash } = found
+    // The whole code matched, so its try comes back whatever happens next.
+    await found.giveBackCode()
     if (!signedIn) {
       if (String(raw.email ?? '').toLowerCase() !== email) return DEAD as never
+      await found.giveBackAddress()
       return fail(401, 'sign-in', SIGN_IN)
     }
+    await found.giveBackAddress()
     if (signedIn.collection !== r.usersSlug) return fail(403, 'wrong-account', 'Sign in with your own account on this site, then enter the code again.')
     const sender = idOf(raw.invitedBy)
     if (sender !== null && String(sender) === String(signedIn.id)) return DEAD as never
@@ -174,9 +184,12 @@ export async function claimCodeInvitation(req: PayloadRequest, r: Resolved, inpu
     const chosen = chosenOf(input.accept, offers.length)
     if (!chosen) return fail(400, 'bad-request', BAD_CHOICE)
     const account = signedIn as unknown as Account
-    if (chosen.size > 0 && r.options.canAccept) {
-      // The same one refusal as a link. It writes nothing and sends no event, so the inviter sees nothing different.
-      if (!(await exactlyTrue(() => r.options.canAccept!({ req, invitation, offers: offers.filter((_, i) => chosen.has(i)), user: account })))) return fail(403, 'not-allowed', NOT_ALLOWED)
+    if (r.options.canAccept) {
+      // The same one refusal as a link. It writes nothing and sends no event, so the inviter sees nothing different. Unlike a
+      // link, a decline by code is asked about too, because it binds the invitation to this account: the host is asked about
+      // every offer on the invitation, so an account it holds back can't answer it at all.
+      const asked = chosen.size > 0 ? offers.filter((_, i) => chosen.has(i)) : offers
+      if (!(await exactlyTrue(() => r.options.canAccept!({ req, invitation, offers: asked, user: account })))) return fail(403, 'not-allowed', NOT_ALLOWED)
     }
     await codeSeam.beforeWrite?.()
     const result = await spendAndGrant(req, r, raw, [{ codeHash: { equals: hash } }, codeInDateWhere(new Date())], account, chosen, 'code')

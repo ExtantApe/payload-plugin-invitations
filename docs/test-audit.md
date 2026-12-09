@@ -2,6 +2,19 @@
 
 Kept by this repo's owning session, per `~/Code/CLAUDE.md`, "Test self-audits". Newest first.
 
+## 2026-12-08: the security review of invitation codes (PR 4)
+
+- Promises changed: once the whole code matches, both tries are given back on every path (the address try stays spent only for a signed-out claim with the wrong address); `canAccept` is asked about a decline by code, about every offer; a made-up well-formed code is counted on its first part and pauses like a real one; unknown keys in `codes` stop the start.
+- Covered (184 tests, 7 added in `test/codes.test.ts`, one more case in the startup test). The five behaviour tests were committed failing before the fix:
+  - `gives a matching code its tries back on every refused claim`: three claims `canAccept` refuses, a refused decline, a signed-out 401, the sender's own claim and a wrong address, then wrong tries from fresh addresses until each code pauses. The vetoed invitation has as many left as an untouched one.
+  - `counts a well-formed code that matches no invitation against its own first part`: a made-up code and a near miss on a real code each add two counter rows, and the made-up code pauses after three.
+  - `asks canAccept about a decline by code too, with every offer`: 403, `canAccept` asked once with both offers, the record and events unchanged.
+  - `reads wrong-account for a signed-in account from another auth collection`: a second auth collection is added to the made-up site. 403 `wrong-account` three times against a per-code limit of 2, nothing written, and the code still looks up.
+  - `refuses to reissue a record that has no code`, `reads a code on a record that is no longer pending as dead`, `reads every code as dead on a plugin that is turned off` (a matching record written straight to the database): guards that had no test of their own. They pass on the code before the fix too, which is right, since they pin guards that were already there.
+  - the startup test refuses `{ lifetime: 30 }`, `{ lifetimeDays: 30, maxUses: 2 }` and `{ days: 90 }`.
+- Mutation checks, each guard taken out in turn, `test/codes.test.ts` run, a test failed every time: the users-collection check on a claim; the code check on reissue; the off switch in the code look-up; the pending check on read; giving the code's try back after a match on a claim; asking `canAccept` about a decline; counting a made-up code's try (it was given back when no record matched).
+- Gaps skipped (and why): timing is not measured. The test checks the same counter writes happen for a made-up and a real first part, and the code compares against a stand-in so both paths compare once. A timing test would be flaky on a shared machine. With a host limiter nothing can be given back, as the owner decided, and the built-in counter is what the tests run.
+
 ## 2026-12-08: invitation codes (K931, unreleased 0.2.0)
 
 - Promises added: with `codes` on, each invitation gets a code that reaches `send` once and is stored only as two keyed hashes; no read, event or log line carries the code or a hash; a code lasts until used unless `codes.lifetimeDays` is set, apart from `linkDays`; a signed-in claim binds the invitation to that account in one conditional write; tries pause per address (`code`) and per code (`codeDaily`), never end an invitation, and fail closed; a signed-out claim with an address writes nothing and reads the same whether an account exists; a right look-up spends nothing; staff or the sender can reissue, and the old code and link stop at once; the sender can't claim their own; a refused or paused claim leaves the record and the events as they were; every dead code reads the same.

@@ -200,6 +200,8 @@ export const invitations =
     if (typeof days !== 'number' || !Number.isFinite(days) || days <= 0) throw new Error('payload-plugin-invitations: `linkDays` must be a number above zero')
     const codes = (options as { codes?: unknown }).codes
     if (codes !== undefined && (codes === null || typeof codes !== 'object' || Array.isArray(codes))) throw new Error(`payload-plugin-invitations: \`codes\` must be an object, such as \`{}\` or \`{ lifetimeDays: 90 }\`, or left out. It was given ${given(codes)}`)
+    // Strict: a mistyped key such as `lifetime` would otherwise leave codes with no end date without a word.
+    if (codes !== undefined && Object.keys(codes as object).some((k) => k !== 'lifetimeDays')) throw new Error('payload-plugin-invitations: `codes` takes only `lifetimeDays`. Check the spelling of the other keys')
     const codeDays = (codes as { lifetimeDays?: unknown } | undefined)?.lifetimeDays
     if (codeDays !== undefined && codeDays !== null && (typeof codeDays !== 'number' || !Number.isFinite(codeDays) || codeDays <= 0))
       throw new Error('payload-plugin-invitations: `codes.lifetimeDays` must be a number above zero, or left out for codes with no end date')

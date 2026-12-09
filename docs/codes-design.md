@@ -18,7 +18,7 @@ Why a finding part: the per-code limit needs to know which code a wrong try was 
 
 **A code binds to whoever claims it, once.** A claim is an answer made with the code by a signed-in account. It is one conditional write that matches the record's id, `pending`, the current `codeHash` and a code still in date. It sets `answered`, puts the claiming account in `user`, records the choices and clears both hashes and the link's hash. Of two claims at the same moment, one wins and the other reads a dead code. The link stops working at the same moment, and a link answer kills the code the same way.
 
-**Wrong tries pause, they never end an invite.** Two new limits on the existing counter, with the existing address handling (`limits.proxies` or `limits.addressOf`): `code`, 10 an hour per network address, and `codeDaily`, 20 a day per code. Order on every code request: the address try, then the record is found by its first part, then the per-code try, then the full comparison. A request with no address, or a counter that can't be read or written, is refused. A paused code answers 429 with the same words as the address limit, and nothing is written to the record. A reissued code counts from zero, because its finding part is new.
+**Wrong tries pause, they never end an invite.** Two new limits on the existing counter, with the existing address handling (`limits.proxies` or `limits.addressOf`): `code`, 10 an hour per network address, and `codeDaily`, 20 a day per code. Order on every code request: the address try, then the per-code try on the hash of the first part, then the record is found by that hash, then the full comparison. Changed after the security review: the per-code try now comes before the look-up, so a made-up code is counted and paused the same way as a real one and does the same work. A request with no address, or a counter that can't be read or written, is refused. A paused code answers 429 with the same words as the address limit, and nothing is written to the record. A reissued code counts from zero, because its finding part is new.
 
 **Delivery through `send`.** `send` gets `code?: string` beside `url`. It is there only when codes are on. The plain code travels from the save to `send` the way the token already does, kept beside the request and never on it, and is dropped once used. `send` is called after the commit, as today. Its contract is otherwise unchanged.
 
@@ -36,13 +36,17 @@ Why the link is replaced too: `send` has always had a `url`, and a reissue that 
 
 **No self-claim.** The account that sent the invitation can't claim it. It reads the one dead-code answer, the same as the link already does.
 
-**The inviter sees nothing different.** A claim that `canAccept` refuses writes nothing and sends no event, as a refused link answer already does. Code tries are counted in the limits collection, keyed by a hash, and never on the record. A paused code's `limitHit` event carries no invitation id. So for an address the host holds back, such as a child's, a paused code or a vetoed claim, the record and the events are exactly those of an invitation nobody has touched yet. No reason is stored or sent.
+**The inviter sees nothing different.** A claim that `canAccept` refuses writes nothing and sends no event, as a refused link answer already does. The person claiming reads 403 `not-allowed`, the link's refusal, and not the shared 404: they already hold the whole code. Changed after the security review: `canAccept` is asked about a decline by code too (about every offer, since an empty list would pass a host check such as `offers.every(...)`), and once the whole code matches both tries are given back on every path, so a refused claim leaves no count behind. Code tries are counted in the limits collection, keyed by a hash, and never on the record. A paused code's `limitHit` event carries no invitation id. So for an address the host holds back, such as a child's, a paused code or a vetoed claim, the record and the events are exactly those of an invitation nobody has touched yet. No reason is stored or sent.
 
 **Every refusal reads the same.** Every dead or wrong code, whether wrong, malformed, unknown, expired, spent, withdrawn, replaced by a reissue, the sender's own, aimed at the wrong address when signed out or from another copy of the plugin, reads 404 `invalid`, "This invitation code isn't valid." The link's answers are untouched.
 
 **Transactions.** A reissue sends an email, so it runs under the same guard as a send: it opens a transaction when the request has none, and when the database gives none it is refused with the existing 500, unless `allowNoTransactions: true`. A claim follows the answer: it needs no transaction, and its writes join one the host opened.
 
-## For a decision by the chief of staff
+## Decided
+
+The owner decided all six on 2026-12-08, as built. The words are in `docs/decisions.md`.
+
+## The six points that were open
 
 1. The code's default life is no end, following the ruling. The design record had proposed 90 days.
 2. A reissue also replaces the link and gives both fresh dates.
