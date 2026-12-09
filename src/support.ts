@@ -165,12 +165,25 @@ const keep = async () => undefined
  * nothing can be given back, so the try stays spent there. Null means the try was refused.
  */
 export async function takeTry(req: PayloadRequest, r: Resolved, name: LimitName, subject: string): Promise<(() => Promise<void>) | null> {
+  const outcome = await tryOutcome(req, r, name, subject)
+  return typeof outcome === 'function' ? outcome : null
+}
+
+/**
+ * The same as `takeTry`, telling a refusal apart: `full` when the limit's count is used up (with a host limiter, when it
+ * answers anything but true without throwing), `broken` when the counter can't be read or written or the rule is nonsense.
+ * Only the code's daily limit treats the two differently: a full count pauses wrong tries, and a broken one refuses.
+ */
+export async function tryOutcome(req: PayloadRequest, r: Resolved, name: LimitName, subject: string): Promise<(() => Promise<void>) | 'full' | 'broken'> {
   try {
     const custom = r.options.limits?.allow
-    if (custom) return (await custom(name, subject)) === true ? keep : null
+    if (custom) return (await custom(name, subject)) === true ? keep : 'full'
     const rule = { ...DEFAULTS[name], ...(r.options.limits?.[name] ?? {}) }
-    if (!Number.isFinite(rule.max) || !Number.isFinite(rule.seconds) || rule.max < 0 || rule.seconds <= 0) return null
+    if (!Number.isFinite(rule.max) || !Number.isFinite(rule.seconds) || rule.max < 0 || rule.seconds <= 0) return 'broken'
     const max = Math.floor(rule.max)
+    // A rule that allows no try at all counts as broken, so it refuses everything. Read as a full count, it would pause
+    // the code's wrong tries and let the right code through, which isn't what a host who set zero meant.
+    if (max < 1) return 'broken'
     const payload = req.payload
     const collection = r.limitsSlug as never
     const key = keyedHash(secretOf(req, r), 'limit', `${name}:${subject}`)
@@ -178,7 +191,7 @@ export async function takeTry(req: PayloadRequest, r: Resolved, name: LimitName,
     await payload.db.deleteMany({ collection, where: { and: [{ key: { equals: key } }, { expiresAt: { less_than_equal: now.toISOString() } }] } })
     const held = await payload.find({ collection, where: { key: { equals: key } }, pagination: false, depth: 0, overrideAccess: true })
     const taken = new Set(held.docs.map((d) => (d as { slot?: unknown }).slot))
-    if (taken.size >= max) return null
+    if (taken.size >= max) return 'full'
     await limiterSeam.afterRead?.()
     const expiresAt = new Date(now.getTime() + rule.seconds * 1000).toISOString()
     const start = Math.floor(Math.random() * max)
@@ -193,11 +206,11 @@ export async function takeTry(req: PayloadRequest, r: Resolved, name: LimitName,
         }
       } catch (error) {
         // Another try took this slot first. Any other failure means the counter can't be written, which refuses.
-        if (!isTaken(error)) return null
+        if (!isTaken(error)) return 'broken'
       }
     }
-    return null
+    return 'full'
   } catch {
-    return null
+    return 'broken'
   }
 }
