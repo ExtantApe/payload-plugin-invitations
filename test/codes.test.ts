@@ -464,27 +464,55 @@ describe('tries and pauses', () => {
 
   it('pauses one code after its daily count of wrong tries from any address, without ending it, and other codes carry on', async () => {
     const made = await s.invite(staff, { email: 'dan@example.com' })
-    const other = await s.invite(staff, { email: 'eve@example.com' })
-    void other
+    await s.invite(staff, { email: 'eve@example.com' })
     const code = s.sent[0]!.code!
     const before = await snapshot(s, made.id)
     s.events.length = 0
     for (let i = 0; i < 3; i++) expect((await look(s, near(code), { ip: `198.51.100.${i + 1}` })).status).toBe(404)
-    const paused = await look(s, code, { ip: '198.51.100.50' })
+    // Wrong tries now read the pause answer, for a look-up and a claim alike.
+    const paused = await look(s, near(code), { ip: '198.51.100.50' })
     expect(paused.status).toBe(429)
     expect(paused.json.error).toBe('rate-limited')
-    const pausedClaim = await claim(s, { code, accept: [0] }, { token: await s.login('member@example.com'), ip: '198.51.100.51' })
+    const pausedClaim = await claim(s, { code: near(code), accept: [0] }, { token: await s.login('member@example.com'), ip: '198.51.100.51' })
     expect(pausedClaim.status).toBe(429)
     expect(pausedClaim.text).toBe(paused.text)
+    // A signed-out claim reads the pause answer even with the right code and address, so guessing addresses stays capped.
+    const signedOut = await claim(s, { code, accept: [0], email: 'dan@example.com' }, { ip: '198.51.100.54' })
+    expect(signedOut.status).toBe(429)
+    expect(signedOut.text).toBe(paused.text)
     // The invitation isn't ended, and its record shows nothing of the pause.
     expect(await snapshot(s, made.id)).toBe(before)
     const hit = s.events.filter((e) => e.type === 'limitHit')
     expect(hit.length).toBeGreaterThan(0)
     expect(hit.every((e) => e.invitation === null && e.limit === 'codeDaily')).toBe(true)
     expect((await look(s, s.sent[1]!.code, { ip: '198.51.100.52' })).status).toBe(200)
-    // A reissued code counts from zero.
+  })
+
+  it('lets the whole right code through while its code is paused, for a look-up and a signed-in claim', async () => {
+    const made = await s.invite(staff, { email: 'dan@example.com' })
+    const code = s.sent[0]!.code!
+    for (let i = 0; i < 3; i++) expect((await look(s, near(code), { ip: `198.51.101.${i + 1}` })).status).toBe(404)
+    expect((await look(s, near(code), { ip: '198.51.101.9' })).status).toBe(429)
+    const before = await snapshot(s, made.id)
+    const seen = await look(s, code, { ip: '198.51.101.10' })
+    expect(seen.status).toBe(200)
+    expect(seen.json.offer.offers).toHaveLength(1)
+    expect(await snapshot(s, made.id)).toBe(before)
+    expect((await look(s, near(code), { ip: '198.51.101.11' })).status).toBe(429)
+    const res = await claim(s, { code, accept: [0] }, { token: await s.login('member@example.com'), ip: '198.51.101.12' })
+    expect(res.status).toBe(200)
+    expect(s.grants).toHaveLength(1)
+    expect((await s.stored(made.id))!.status).toBe('answered')
+  })
+
+  it('starts a reissued code counting from zero', async () => {
+    const made = await s.invite(staff, { email: 'dan@example.com' })
+    const code = s.sent[0]!.code!
+    for (let i = 0; i < 4; i++) await look(s, near(code), { ip: `198.51.102.${i + 1}` })
     expect((await reissue(s, made.id, await s.login('staff@example.com'))).status).toBe(200)
-    expect((await look(s, s.sent.at(-1)!.code, { ip: '198.51.100.53' })).status).toBe(200)
+    const fresh = s.sent.at(-1)!.code!
+    expect((await look(s, near(fresh), { ip: '198.51.102.20' })).status).toBe(404)
+    expect((await look(s, fresh, { ip: '198.51.102.21' })).status).toBe(200)
   })
 
   it('refuses a try with no address on its own, and counts nothing', async () => {
@@ -590,6 +618,7 @@ describe('a counter that can’t be read', () => {
   it('refuses the try, for the address and the per-code limit alike, and hands the host limiter the new names', async () => {
     const names: string[] = []
     let broken: string | null = 'codeDaily'
+    let full: string | null = null
     await withSite(
       {
         codes: {},
@@ -598,7 +627,7 @@ describe('a counter that can’t be read', () => {
           allow: (name) => {
             names.push(name)
             if (name === broken) throw new Error('counter down')
-            return true
+            return name !== full
           },
         },
       },
@@ -615,6 +644,11 @@ describe('a counter that can’t be read', () => {
         expect(await snapshot(s, made.id)).toBe(before)
         broken = null
         expect((await look(s, code)).status).toBe(200)
+        // The host's limiter says no for the code: that is a pause, and the right code still gets through.
+        full = 'codeDaily'
+        expect((await look(s, code)).status).toBe(200)
+        expect((await look(s, code.slice(0, -1) + (code.endsWith('a') ? 'b' : 'a'))).status).toBe(429)
+        full = null
         expect(new Set(names)).toEqual(new Set(['send', 'code', 'codeDaily']))
       },
     )
