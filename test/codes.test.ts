@@ -1,6 +1,6 @@
 import { configToSchema } from '@payloadcms/graphql'
 import { graphql, printSchema } from 'graphql'
-import { createLocalReq, initTransaction, killTransaction, type PayloadRequest } from 'payload'
+import { createLocalReq, initTransaction, killTransaction, type PayloadRequest, type Plugin } from 'payload'
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { CODE_SECRET_BITS, codeSeam, newCode, parseCode } from '../src/codes.js'
@@ -205,6 +205,7 @@ describe('how long a code lasts', () => {
     const build = (value: unknown) => () => invitations({ ...base, codes: value } as never)({ collections: [] } as never)
     for (const bad of [true, 'yes', 1, null, [], () => ({})]) expect(build(bad)).toThrow(/`codes` must be an object/)
     for (const bad of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, '30', true, {}]) expect(build({ lifetimeDays: bad })).toThrow(/`codes.lifetimeDays` must be a number above zero/)
+    for (const bad of [{ lifetime: 30 }, { lifetimeDays: 30, maxUses: 2 }, { days: 90 }]) expect(build(bad)).toThrow(/`codes` takes only `lifetimeDays`/)
     for (const good of [undefined, {}, { lifetimeDays: 30 }, { lifetimeDays: 0.5 }, { lifetimeDays: null }]) expect(build(good)).not.toThrow()
   })
 })
@@ -497,6 +498,50 @@ describe('tries and pauses', () => {
     expect(s.events.filter((e) => e.type === 'limitHit').every((e) => e.reason === 'no-address')).toBe(true)
   })
 
+  /** Spends wrong tries at a code from fresh addresses until it pauses, and says how many it took. */
+  const triesLeft = async (code: string, tag: number) => {
+    for (let i = 0; i < 10; i++) {
+      const res = await look(s, near(code), { ip: `192.0.2.${tag * 10 + i}` })
+      if (res.status === 429) return i
+      expect(res.status).toBe(404)
+    }
+    return 10
+  }
+
+  it('gives a matching code its tries back on every refused claim, so nobody can count a vetoed account’s tries', async () => {
+    await s.invite(staff, { email: 'kid@example.com' })
+    await s.invite(staff, { email: 'untouched@example.com' })
+    const code = s.sent[0]!.code!
+    const memberToken = await s.login('member@example.com')
+    s.rules.canAccept = () => false
+    for (let i = 0; i < 3; i++) expect((await claim(s, { code, accept: [0] }, { token: memberToken, ip: `198.18.0.${i + 1}` })).status).toBe(403)
+    expect((await claim(s, { code, accept: [] }, { token: memberToken, ip: '198.18.0.4' })).status).toBe(403)
+    expect((await claim(s, { code, accept: [0], email: 'kid@example.com' }, { ip: '198.18.0.5' })).status).toBe(401)
+    expect((await claim(s, { code, accept: [0] }, { token: await s.login('staff@example.com'), ip: '198.18.0.6' })).status).toBe(404)
+    expect((await claim(s, { code, accept: [0], email: 'someone-else@example.com' }, { ip: '198.18.0.7' })).status).toBe(404)
+    delete s.rules.canAccept
+    expect(await triesLeft(code, 1)).toBe(await triesLeft(s.sent[1]!.code!, 2))
+    expect(await triesLeft(code, 3)).toBe(0)
+  })
+
+  it('counts a well-formed code that matches no invitation against its own first part, and pauses it the same way', async () => {
+    await s.invite(staff, { email: 'dan@example.com' })
+    const real = s.sent[0]!.code!
+    const fake = newCode().code
+    let rows = (await s.raw('invitations-limits')).length
+    expect((await look(s, fake, { ip: '192.0.2.200' })).status).toBe(404)
+    const afterFake = (await s.raw('invitations-limits')).length - rows
+    rows = (await s.raw('invitations-limits')).length
+    expect((await look(s, near(real), { ip: '192.0.2.201' })).status).toBe(404)
+    const afterReal = (await s.raw('invitations-limits')).length - rows
+    expect(afterFake).toBe(2)
+    expect(afterReal).toBe(afterFake)
+    // Two more wrong tries at the fake one, from other addresses, and it pauses like a real code.
+    expect((await look(s, fake, { ip: '192.0.2.202' })).status).toBe(404)
+    expect((await look(s, fake, { ip: '192.0.2.203' })).status).toBe(404)
+    expect((await look(s, fake, { ip: '192.0.2.204' })).status).toBe(429)
+  })
+
   it('counts reissues against the reissuer’s send limit', async () => {
     const made = await s.invite(staff, { email: 'dan@example.com' })
     const token = await s.login('staff@example.com')
@@ -690,5 +735,88 @@ describe('the inviter sees nothing different', () => {
     delete h.rules.canAccept
     expect((await claim(h, { code: h.sent[0]!.code, accept: [0] }, { token: await h.login('dan@example.com') })).status).toBe(200)
     void dan
+  })
+})
+
+describe('guards that stand on their own', () => {
+  it('reads wrong-account for a signed-in account from another auth collection, writes nothing and keeps the code’s tries', async () => {
+    const admins: Plugin = (config) => ({ ...config, collections: [...(config.collections ?? []), { slug: 'admins', auth: true, fields: [] }] })
+    await withSite(
+      { codes: {}, limits: { ...ROOMY, codeDaily: { max: 2 } } },
+      async (s) => {
+        const staff = await s.make('staff@example.com', { staff: true })
+        await s.payload.create({ collection: 'admins' as never, data: { email: 'root@example.com', password: 'correct-horse-battery' } as never })
+        const made = await s.invite(staff, { email: 'dan@example.com' })
+        const code = s.sent[0]!.code!
+        const before = await snapshot(s, made.id)
+        const token = (await s.payload.login({ collection: 'admins' as never, data: { email: 'root@example.com', password: 'correct-horse-battery' } })).token as string
+        for (let i = 0; i < 3; i++) {
+          const res = await claim(s, { code, accept: [0] }, { token })
+          expect(res.status).toBe(403)
+          expect(res.json.error).toBe('wrong-account')
+        }
+        expect(await snapshot(s, made.id)).toBe(before)
+        expect(s.grants).toHaveLength(0)
+        expect((await look(s, code)).status).toBe(200)
+      },
+      { plugins: [admins] },
+    )
+  })
+
+  it('refuses to reissue a record that has no code', async () => {
+    const made = await two(h, ann)
+    await h.payload.db.updateOne({ collection: 'invitations' as never, id: made.id, data: { hasCode: false } })
+    const res = await reissue(h, made.id, await h.login('ann@example.com'))
+    expect(res.status).toBe(400)
+    expect(res.json.error).toBe('not-waiting')
+    expect(h.sent).toHaveLength(1)
+  })
+
+  it('reads a code on a record that is no longer pending as dead, even if its hashes were left behind', async () => {
+    const made = await two(h, ann)
+    const code = h.sent[0]!.code!
+    await h.payload.db.updateOne({ collection: 'invitations' as never, id: made.id, data: { status: 'answered' } })
+    expect((await look(h, code)).json).toEqual({ error: 'invalid', message: DEAD_CODE })
+    expect((await claim(h, { code, accept: [0] }, { token: await h.login('cat@example.com') })).status).toBe(404)
+    expect(h.grants).toHaveLength(0)
+  })
+
+  it('reads every code as dead on a plugin that is turned off, even a stored one that would match', async () => {
+    await withSite({ codes: {}, limits: ROOMY, enabled: false }, async (s) => {
+      const key = (s.payload as unknown as { secret: string }).secret
+      const made = newCode()
+      await s.payload.db.create({
+        collection: 'invitations' as never,
+        data: {
+          email: 'dan@example.com',
+          offers: [{ kind: 'member', label: 'Member of the club' }],
+          status: 'pending',
+          expires: new Date(Date.now() + 86_400_000).toISOString(),
+          hasCode: true,
+          codeKey: keyedHash(key, 'code-key', made.selector),
+          codeHash: keyedHash(key, 'code', made.selector + made.secret),
+          liveKey: 'live:made-up',
+        },
+      })
+      expect((await look(s, made.code)).status).toBe(404)
+      expect(await lookupCode(await req(s), made.code)).toMatchObject({ ok: false, status: 404, error: 'invalid' })
+    })
+  })
+
+  it('asks canAccept about a decline by code too, with every offer, and a refusal leaves the record and events as they were', async () => {
+    const made = await h.invite(ann, { email: 'dan@example.com', offers: [{ kind: 'member' }, { kind: 'member' }] })
+    const before = await snapshot(h, made.id)
+    h.events.length = 0
+    const asked: number[] = []
+    h.rules.canAccept = ({ offers }) => {
+      asked.push(offers.length)
+      return false
+    }
+    const res = await claim(h, { code: h.sent[0]!.code, accept: [] }, { token: await h.login('cat@example.com') })
+    expect(res.status).toBe(403)
+    expect(res.json.error).toBe('not-allowed')
+    expect(asked).toEqual([2])
+    expect(await snapshot(h, made.id)).toBe(before)
+    expect(h.events).toEqual([])
   })
 })
