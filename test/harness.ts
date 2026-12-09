@@ -17,7 +17,8 @@ export const PW = 'correct-horse-battery'
 let sites = 0
 
 export type U = { id: string | number; email?: string }
-export type Sent = { to: string; url: string; token: string }
+/** One call to `send`: the address, the link, its token, the code when codes are on, and the keys of the invitation `send` was given. */
+export type Sent = { to: string; url: string; token: string; code?: string; keys: string[] }
 
 export type Site = Awaited<ReturnType<typeof startSite>>
 
@@ -59,11 +60,11 @@ export async function startSite(over: Partial<InvitationsOptions> = {}, host: Ho
   const events: Omit<InvitationEvent, 'req'>[] = []
   const grants: { kind: string; user: string; invitation: string }[] = []
   const rules: {
-    canInvite?: (a: { req: PayloadRequest; data: Record<string, unknown>; operation: 'create' | 'withdraw' }) => unknown
+    canInvite?: (a: { req: PayloadRequest; data: Record<string, unknown>; operation: 'create' | 'withdraw' | 'reissue' }) => unknown
     canManage?: (a: { req: PayloadRequest; doc: unknown }) => unknown
     send?: (a: { to: string }) => void
     grant?: (a: { kind: string }) => void
-    canAccept?: (a: { offers: { kind: string }[] }) => unknown
+    canAccept?: (a: { offers: { kind: string }[]; user?: unknown; invitation?: Record<string, unknown> }) => unknown
     onEvent?: (event: InvitationEvent) => void | Promise<void>
     readOnly?: boolean
   } = {}
@@ -93,12 +94,14 @@ export async function startSite(over: Partial<InvitationsOptions> = {}, host: Ho
           ],
           canInvite: ({ req, data, operation }) => (rules.canInvite ? rules.canInvite({ req, data, operation }) : (req.user as { staff?: boolean } | null)?.staff === true) as boolean,
           canManage: ({ req, doc }) => (rules.canManage ? rules.canManage({ req, doc }) : (req.user as { staff?: boolean } | null)?.staff === true) as boolean,
-          canAccept: ({ offers }) => (rules.canAccept ? rules.canAccept({ offers }) : true),
+          canAccept: ({ offers, user, invitation }) => (rules.canAccept ? rules.canAccept({ offers, user, invitation }) : true),
           canDelete: ({ req }) => (req.user as { staff?: boolean } | null)?.staff === true && deleteOn.value,
           linkUrl: 'https://club.example/invite',
-          send: ({ invitation, url }) => {
+          send: (args) => {
+            const { invitation, url } = args
             rules.send?.({ to: invitation.email })
-            sent.push({ to: invitation.email, url, token: new URL(url).searchParams.get('token') ?? '' })
+            const code = (args as { code?: string }).code
+            sent.push({ to: invitation.email, url, token: new URL(url).searchParams.get('token') ?? '', ...(code === undefined ? {} : { code }), keys: Object.keys(invitation) })
           },
           grant: ({ invitation, offer, user }) => {
             rules.grant?.({ kind: offer.kind })

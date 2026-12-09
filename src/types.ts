@@ -20,13 +20,17 @@ export type Invitation = {
   offers: { kind: string; label?: string | null; target?: { relationTo: string; value: string | number } | null }[]
   status: 'pending' | 'answered' | 'withdrawn' | 'expired'
   expires: string
+  /** True when the invitation was made with a code beside its link (codes on). */
+  hasCode?: boolean | null
+  /** When the code stops working. Empty when it has no end. */
+  codeExpires?: string | null
   invitedBy?: string | number | { id: string | number } | null
   [key: string]: unknown
 }
 
 export type InvitationOffer = Invitation['offers'][number]
 
-export type InvitationEventType = 'created' | 'sent' | 'sendFailed' | 'withdrawn' | 'answered' | 'offerAccepted' | 'offerDeclined' | 'limitHit'
+export type InvitationEventType = 'created' | 'sent' | 'sendFailed' | 'withdrawn' | 'answered' | 'offerAccepted' | 'offerDeclined' | 'limitHit' | 'codeReissued'
 
 /** What `onEvent` receives. It never carries a token, a hash or free text. */
 export type InvitationEvent = {
@@ -39,13 +43,15 @@ export type InvitationEvent = {
   offer?: string
   /** A short code such as `send-threw` or `no-address`, never free text. */
   reason?: string
-  /** For `limitHit`: which limit. */
+  /** For `limitHit`: which limit. A paused code's `limitHit` carries no invitation id. */
   limit?: LimitName
+  /** For `answered` and the per-offer events: `code` when the answer came with a code. Left out for a link. */
+  via?: 'code'
   /** The request, which carries the transaction when the host opened one. */
   req: PayloadRequest
 }
 
-export type LimitName = 'link' | 'send'
+export type LimitName = 'link' | 'send' | 'code' | 'codeDaily'
 
 export type LimitRule = { max?: number; seconds?: number }
 
@@ -63,9 +69,9 @@ export type InvitationsOptions = {
   /**
    * Who may send this invitation. Only an exact `true` passes. With no function, nobody can. `operation` is `create` for a
    * send. It is `withdraw`, with the stored record as `data`, when the sender of a waiting invitation withdraws it. Only the
-   * sender is ever asked about a withdrawal.
+   * sender is ever asked about a withdrawal. It is `reissue`, again with the stored record, when the sender asks for a new code.
    */
-  canInvite?: (args: { req: PayloadRequest; data: Record<string, unknown>; operation: 'create' | 'withdraw' }) => boolean | Promise<boolean>
+  canInvite?: (args: { req: PayloadRequest; data: Record<string, unknown>; operation: 'create' | 'withdraw' | 'reissue' }) => boolean | Promise<boolean>
   /** Who may read it, and withdraw it whoever sent it. Only an exact `true` passes. With no function, nobody can. */
   canManage?: (args: { req: PayloadRequest; doc: Invitation }) => boolean | Promise<boolean>
   /** Who may delete a record. Only an exact `true` passes. Default: nobody. */
@@ -81,14 +87,23 @@ export type InvitationsOptions = {
    * trail can't tell a refused grant from a given one. Keep your own note of a refusal if you need one.
    */
   grant: (args: { req: PayloadRequest; invitation: Invitation; offer: InvitationOffer; user: Account }) => void | Promise<void>
-  /** Emails the link. Called once, after the save is committed. A save that is rolled back sends nothing. */
-  send: (args: { req: PayloadRequest; invitation: Invitation; url: string }) => void | Promise<void>
+  /**
+   * Emails the link. Called once, after the save is committed. A save that is rolled back sends nothing. With `codes` on it
+   * gets the code too, once, and it is called again with a fresh link and code when a code is reissued.
+   */
+  send: (args: { req: PayloadRequest; invitation: Invitation; url: string; code?: string }) => void | Promise<void>
   /** The page where the person opens the invitation. A string gets `?token=<token>` added. A function builds the whole address. */
   linkUrl: string | ((token: string) => string)
   /** Receives every step, for your audit log. Its failures are logged and change nothing. */
   onEvent?: (event: InvitationEvent) => void | Promise<void>
   /** How long an emailed link lasts. Default 7. */
   linkDays?: number
+  /**
+   * Turns on invitation codes beside the emailed link. Every new invitation also gets a code, which reaches `send` once.
+   * `lifetimeDays` is how long a code lasts. Left out, a code has no end date and works until the invitation is answered
+   * or withdrawn.
+   */
+  codes?: { lifetimeDays?: number | null }
   /** Names the sender on the offer page, for example from their profile. */
   senderLabel?: (user: Record<string, unknown>) => string | undefined
   /** Returns true when the session is read-only, such as an administrator viewing the site as someone else. Every write is refused then. */
@@ -96,8 +111,12 @@ export type InvitationsOptions = {
   limits?: {
     /** Looking up or answering a link, per network address. Default 10 an hour. */
     link?: LimitRule
-    /** Invitations sent, per sender. Default 50 an hour. */
+    /** Invitations sent and codes reissued, per sender. Default 50 an hour. */
     send?: LimitRule
+    /** Looking up or claiming a code, per network address. Default 10 an hour. */
+    code?: LimitRule
+    /** Tries against one code, from any address. Default 20 a day. Past it the code pauses. It never ends the invitation. */
+    codeDaily?: LimitRule
     /** Your own limiter. Only an exact `true` lets the try through. With it set, the plugin stores no counters. */
     allow?: (name: LimitName, key: string) => boolean | Promise<boolean>
     /**
@@ -132,6 +151,10 @@ export type Resolved = {
   usersSlug: string
   options: InvitationsOptions
   linkSeconds: number
+  /** Whether codes are on. */
+  codes: boolean
+  /** How long a code lasts, or null for no end. */
+  codeSeconds: number | null
   builtInLimits: boolean
   /** Work that waits for a transaction to commit, by transaction id. Filled only once the adapter's commit is watched. */
   afterCommit: { watched: boolean; waiting: Map<string, (() => Promise<void>)[]> }

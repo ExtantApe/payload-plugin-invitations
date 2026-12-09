@@ -1,4 +1,4 @@
-import { APIError, type PayloadRequest } from 'payload'
+import { APIError, type PayloadRequest, type Where } from 'payload'
 
 import { keyedHash } from './crypto.js'
 import type { Invitation, InvitationEvent, LimitName, LimitRule, Resolved } from './types.js'
@@ -38,7 +38,7 @@ export const idOf = (v: unknown): string | number | null => {
 
 /** An invitation without any hash or internal key, as the host's functions and the API see it. */
 export function toInvitation(raw: Record<string, unknown>): Invitation {
-  const { tokenHash: _t, liveKey: _l, ...rest } = raw
+  const { tokenHash: _t, liveKey: _l, codeHash: _c, codeKey: _k, ...rest } = raw
   const out = { ...rest } as Record<string, unknown>
   if (out._id !== undefined && out.id === undefined) out.id = out._id
   delete out._id
@@ -48,6 +48,24 @@ export function toInvitation(raw: Record<string, unknown>): Invitation {
 
 /** The value `liveKey` takes once an invitation stops waiting. It is unique per record, so it never blocks another one. */
 export const closedKey = (id: unknown) => `closed:${String(id)}`
+
+const after = (value: unknown, now: Date) => new Date(String(value)).getTime() > now.getTime()
+
+/** Whether a stored record's code still works by date: it has one, and its end is empty (no end) or still ahead. */
+export const codeInDate = (doc: Record<string, unknown>, now: Date) => doc.hasCode === true && (doc.codeExpires === null || doc.codeExpires === undefined || after(doc.codeExpires, now))
+
+/** Whether an invitation still waits: pending, with its link or its code still in date. */
+export const isWaiting = (doc: Record<string, unknown>, now: Date) => doc.status === 'pending' && (after(doc.expires, now) || codeInDate(doc, now))
+
+/** The database's form of a code still in date. */
+export const codeInDateWhere = (now: Date): Where => ({
+  and: [{ hasCode: { equals: true } }, { or: [{ codeExpires: { exists: false } }, { codeExpires: { greater_than: now.toISOString() } }] }],
+})
+
+/** The database's form of `isWaiting`, for conditional writes and the duplicate check. */
+export const waitingWhere = (now: Date): Where => ({
+  and: [{ status: { equals: 'pending' } }, { or: [{ expires: { greater_than: now.toISOString() } }, codeInDateWhere(now)] }],
+})
 
 export async function emit(req: PayloadRequest, r: Resolved, event: Omit<InvitationEvent, 'at' | 'req' | 'actor'> & { actor?: string | number | null }): Promise<void> {
   const fn = r.options.onEvent
@@ -63,6 +81,8 @@ export async function emit(req: PayloadRequest, r: Resolved, event: Omit<Invitat
 const DEFAULTS: Record<LimitName, Required<LimitRule>> = {
   link: { max: 10, seconds: 3600 },
   send: { max: 50, seconds: 3600 },
+  code: { max: 10, seconds: 3600 },
+  codeDaily: { max: 20, seconds: 86_400 },
 }
 
 /**
@@ -133,11 +153,23 @@ export const limiterSeam: { afterRead?: () => Promise<void> } = {}
  * These writes stay outside any transaction on the request, so a try stays counted when the caller's own write is rolled back.
  */
 export async function allowTry(req: PayloadRequest, r: Resolved, name: LimitName, subject: string): Promise<boolean> {
+  return (await takeTry(req, r, name, subject)) !== null
+}
+
+/** Gives nothing back. A host's own limiter has no way to be handed a try back. */
+const keep = async () => undefined
+
+/**
+ * The same as `allowTry`, and on a yes it also returns a way to give the try back. Only the code look-up uses that, for a
+ * right code. With the built-in counter, giving back removes the one row this try inserted. With the host's own limiter
+ * nothing can be given back, so the try stays spent there. Null means the try was refused.
+ */
+export async function takeTry(req: PayloadRequest, r: Resolved, name: LimitName, subject: string): Promise<(() => Promise<void>) | null> {
   try {
     const custom = r.options.limits?.allow
-    if (custom) return (await custom(name, subject)) === true
+    if (custom) return (await custom(name, subject)) === true ? keep : null
     const rule = { ...DEFAULTS[name], ...(r.options.limits?.[name] ?? {}) }
-    if (!Number.isFinite(rule.max) || !Number.isFinite(rule.seconds) || rule.max < 0 || rule.seconds <= 0) return false
+    if (!Number.isFinite(rule.max) || !Number.isFinite(rule.seconds) || rule.max < 0 || rule.seconds <= 0) return null
     const max = Math.floor(rule.max)
     const payload = req.payload
     const collection = r.limitsSlug as never
@@ -146,7 +178,7 @@ export async function allowTry(req: PayloadRequest, r: Resolved, name: LimitName
     await payload.db.deleteMany({ collection, where: { and: [{ key: { equals: key } }, { expiresAt: { less_than_equal: now.toISOString() } }] } })
     const held = await payload.find({ collection, where: { key: { equals: key } }, pagination: false, depth: 0, overrideAccess: true })
     const taken = new Set(held.docs.map((d) => (d as { slot?: unknown }).slot))
-    if (taken.size >= max) return false
+    if (taken.size >= max) return null
     await limiterSeam.afterRead?.()
     const expiresAt = new Date(now.getTime() + rule.seconds * 1000).toISOString()
     const start = Math.floor(Math.random() * max)
@@ -156,14 +188,16 @@ export async function allowTry(req: PayloadRequest, r: Resolved, name: LimitName
       try {
         // A plain insert with no transaction, so a slot that is already taken is reported as taken at once.
         await payload.db.create({ collection, data: { key, slot, expiresAt } })
-        return true
+        return async () => {
+          await payload.db.deleteMany({ collection, where: { slot: { equals: slot } } }).catch(() => undefined)
+        }
       } catch (error) {
         // Another try took this slot first. Any other failure means the counter can't be written, which refuses.
-        if (!isTaken(error)) return false
+        if (!isTaken(error)) return null
       }
     }
-    return false
+    return null
   } catch {
-    return false
+    return null
   }
 }

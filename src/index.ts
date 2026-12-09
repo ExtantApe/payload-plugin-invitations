@@ -1,16 +1,18 @@
 import type { Config, Plugin, PayloadRequest } from 'payload'
 
 import { answerInvitation, lookupInvitation, type InviteResult, type OfferAnswer } from './answer.js'
+import { claimCodeInvitation, lookupCodeInvitation, reissueInvitationCode, type ReissueResult } from './codes.js'
 import { invitationsCollection, limitsCollection } from './collection.js'
 import { ALREADY_WAITING, isTaken, isTransactionId, isWriteConflict, refuse } from './support.js'
 import type { InvitationsOptions, Resolved } from './types.js'
 
 export * from './types.js'
 export type { InviteResult, OfferAnswer } from './answer.js'
+export type { ReissueResult } from './codes.js'
 
 const KEY = 'invitations'
 
-const INTERNAL = ['tokenHash', 'liveKey']
+const INTERNAL = ['tokenHash', 'liveKey', 'codeHash', 'codeKey']
 
 /** The optional options that take a function. Any other value for one of them stops the site from starting. */
 const FUNCTION_OPTIONS = ['canInvite', 'canManage', 'canDelete', 'canAccept', 'onEvent', 'senderLabel', 'isReadOnly'] as const
@@ -150,6 +152,25 @@ export const answerOffer = async (req: PayloadRequest, input: { token?: unknown;
   answerInvitation(req, resolvedOf(req, collection), input)
 
 /**
+ * Looks at the invitation behind a code without spending it, for the page that asks the person whether this is them. The
+ * same function sits behind `POST <slug>/code`. A right code spends no try. A wrong one does, and reads the one dead-code answer.
+ */
+export const lookupCode = async (req: PayloadRequest, code: unknown, collection?: string) => lookupCodeInvitation(req, resolvedOf(req, collection), code)
+
+/**
+ * Claims an invitation with its code: signed in, it answers for that account, with `accept` as for a link. Signed out,
+ * `email` is checked with the code and the answer says to sign in. The same function sits behind `POST <slug>/claim`.
+ */
+export const claimCode = async (req: PayloadRequest, input: { code?: unknown; accept?: unknown; email?: unknown }, collection?: string): Promise<InviteResult<{ answers: OfferAnswer[] }>> =>
+  claimCodeInvitation(req, resolvedOf(req, collection), input)
+
+/**
+ * Gives a waiting invitation a new code and link, for staff or the sender. The same function sits behind
+ * `POST <slug>/reissue`. The code goes to `send` and is never returned.
+ */
+export const reissueCode = async (req: PayloadRequest, id: unknown, collection?: string): Promise<ReissueResult> => reissueInvitationCode(req, resolvedOf(req, collection), id)
+
+/**
  * Invitations for Payload. One collection, `invitations` (the slug is an option), and two public endpoints on it:
  * `POST /offer` shows what is offered and `POST /answer` takes the person's choices. The plugin never grants a role,
  * a membership or a seat: it calls the host's `grant` for each accepted offer.
@@ -177,6 +198,13 @@ export const invitations =
     if (typeof options.linkUrl !== 'string' && typeof options.linkUrl !== 'function') throw new Error('payload-plugin-invitations: pass `linkUrl`, the page where the person opens the invitation')
     const days = options.linkDays ?? 7
     if (typeof days !== 'number' || !Number.isFinite(days) || days <= 0) throw new Error('payload-plugin-invitations: `linkDays` must be a number above zero')
+    const codes = (options as { codes?: unknown }).codes
+    if (codes !== undefined && (codes === null || typeof codes !== 'object' || Array.isArray(codes))) throw new Error(`payload-plugin-invitations: \`codes\` must be an object, such as \`{}\` or \`{ lifetimeDays: 90 }\`, or left out. It was given ${given(codes)}`)
+    // Strict: a mistyped key such as `lifetime` would otherwise leave codes with no end date without a word.
+    if (codes !== undefined && Object.keys(codes as object).some((k) => k !== 'lifetimeDays')) throw new Error('payload-plugin-invitations: `codes` takes only `lifetimeDays`. Check the spelling of the other keys')
+    const codeDays = (codes as { lifetimeDays?: unknown } | undefined)?.lifetimeDays
+    if (codeDays !== undefined && codeDays !== null && (typeof codeDays !== 'number' || !Number.isFinite(codeDays) || codeDays <= 0))
+      throw new Error('payload-plugin-invitations: `codes.lifetimeDays` must be a number above zero, or left out for codes with no end date')
     if (options.enabled !== undefined && typeof options.enabled !== 'boolean') throw new Error('payload-plugin-invitations: `enabled` must be true or false')
     if (options.allowNoTransactions !== undefined && typeof options.allowNoTransactions !== 'boolean') throw new Error('payload-plugin-invitations: `allowNoTransactions` must be true or false')
     const proxies = options.limits?.proxies
@@ -189,6 +217,8 @@ export const invitations =
       usersSlug: options.usersSlug ?? (config.admin?.user as string | undefined) ?? 'users',
       options,
       linkSeconds: Math.round(days * 86400),
+      codes: codes !== undefined,
+      codeSeconds: typeof codeDays === 'number' ? Math.round(codeDays * 86400) : null,
       builtInLimits: typeof options.limits?.allow !== 'function',
       afterCommit: { watched: false, waiting: new Map() },
     }

@@ -2,6 +2,60 @@
 
 Kept by this repo's owning session, per `~/Code/CLAUDE.md`, "Test self-audits". Newest first.
 
+## 2026-12-08: round 2 of the security review (PR 4)
+
+- Promise changed: a signed-out claim with the wrong address keeps both tries spent, so wrong-address guesses with a known code pause it after the daily count.
+- Covered (188 tests, 4 added): `keeps both tries spent on a signed-out claim with the wrong address` (three wrong addresses from three network addresses, then the right address from a fourth reads 429; committed failing before the fix); `keeps the address try spent on a wrong address too`; `gives the address try back on a signed-out claim with the right address`; `gives the address try back on a signed-in claim that is refused` (six tries each from one network address against a limit of four). The wrong-address equality case left the round 1 test, since that path no longer refunds.
+- Mutation checks, `test/codes.test.ts` run each time, a test failed each time: the address refund taken out (the 401 and signed-in refund tests); the wrong-address refusal moved after the refunds (both wrong-address tests); the code refund taken out (the round 1 tries-left test).
+- Gaps skipped: none new.
+
+## 2026-12-08: the security review of invitation codes (PR 4)
+
+- Promises changed: once the whole code matches, both tries are given back on every path (the address try stays spent only for a signed-out claim with the wrong address); `canAccept` is asked about a decline by code, about every offer; a made-up well-formed code is counted on its first part and pauses like a real one; unknown keys in `codes` stop the start.
+- Covered (184 tests, 7 added in `test/codes.test.ts`, one more case in the startup test). The five behaviour tests were committed failing before the fix:
+  - `gives a matching code its tries back on every refused claim`: three claims `canAccept` refuses, a refused decline, a signed-out 401, the sender's own claim and a wrong address, then wrong tries from fresh addresses until each code pauses. The vetoed invitation has as many left as an untouched one.
+  - `counts a well-formed code that matches no invitation against its own first part`: a made-up code and a near miss on a real code each add two counter rows, and the made-up code pauses after three.
+  - `asks canAccept about a decline by code too, with every offer`: 403, `canAccept` asked once with both offers, the record and events unchanged.
+  - `reads wrong-account for a signed-in account from another auth collection`: a second auth collection is added to the made-up site. 403 `wrong-account` three times against a per-code limit of 2, nothing written, and the code still looks up.
+  - `refuses to reissue a record that has no code`, `reads a code on a record that is no longer pending as dead`, `reads every code as dead on a plugin that is turned off` (a matching record written straight to the database): guards that had no test of their own. They pass on the code before the fix too, which is right, since they pin guards that were already there.
+  - the startup test refuses `{ lifetime: 30 }`, `{ lifetimeDays: 30, maxUses: 2 }` and `{ days: 90 }`.
+- Mutation checks, each guard taken out in turn, `test/codes.test.ts` run, a test failed every time: the users-collection check on a claim; the code check on reissue; the off switch in the code look-up; the pending check on read; giving the code's try back after a match on a claim; asking `canAccept` about a decline; counting a made-up code's try (it was given back when no record matched).
+- Gaps skipped (and why): timing is not measured. The test checks the same counter writes happen for a made-up and a real first part, and the code compares against a stand-in so both paths compare once. A timing test would be flaky on a shared machine. With a host limiter nothing can be given back, as the owner decided, and the built-in counter is what the tests run.
+
+## 2026-12-08: invitation codes (K931, unreleased 0.2.0)
+
+- Promises added: with `codes` on, each invitation gets a code that reaches `send` once and is stored only as two keyed hashes; no read, event or log line carries the code or a hash; a code lasts until used unless `codes.lifetimeDays` is set, apart from `linkDays`; a signed-in claim binds the invitation to that account in one conditional write; tries pause per address (`code`) and per code (`codeDaily`), never end an invitation, and fail closed; a signed-out claim with an address writes nothing and reads the same whether an account exists; a right look-up spends nothing; staff or the sender can reissue, and the old code and link stop at once; the sender can't claim their own; a refused or paused claim leaves the record and the events as they were; every dead code reads the same.
+- Covered (177 tests, 37 added in `test/codes.test.ts`; the harness also records the code and the keys of what `send` got). The tests were committed failing before the code.
+- Mutation checks. Each guard below was taken out in turn and `test/codes.test.ts` run. Every one made a test fail:
+  - the constant-time comparison of the whole code (a near miss on the last letter was let in): the dead-code test and the per-code pause test.
+  - the code hash in the claim's conditional write: the claim held at its seam while a reissue lands.
+  - the claim's conditional write, replaced by a write by id: 16 claims at once, and the held claim.
+  - the date check when a code is read: the `lifetimeDays` test and the dead-code test.
+  - no self-claim: the sender's own claim.
+  - the address check for a signed-out claim: the wrong-address test.
+  - the 401 for a signed-out claim (it fell through to binding): the sign-in test.
+  - the address limit: wrong look-ups count, claims pause per address, and the broken counter.
+  - the per-code limit: the pause test and the broken counter.
+  - refusing a try with no address: the no-address test.
+  - giving tries back on a right look-up: the spends-nothing test. Giving them back on a wrong one too: the pause test.
+  - the old code hash in the reissue's conditional write: four reissues at once.
+  - reissue access for anyone, and asking `canInvite` with `create` in place of `reissue`: the sender test.
+  - the reissue's transaction guard, its send limit and its waiting check: one test each.
+  - `codeHash` and `codeKey` in the GraphQL removal list, and the field's `hidden` and read access: the no-read test.
+  - clearing the code on a withdrawal and on an answer: the withdrawal test and the claim test.
+  - `canAccept` for a claim: the inviter-sees-nothing test.
+  - a paused code's `limitHit` with no invitation id: the pause test.
+  - 26 secret letters cut to 25: the 128-bit test.
+  - the read-only refusal for a claim: its test.
+  - the code counting toward whether an invitation waits: the until-used test and the withdrawal test.
+  - stripping the code's hashes from what host functions get: this one survived the first run, because `send` gets a record Payload had already stripped. Added `hands canAccept an invitation with no hash or key in it`, which goes through the raw record, and it now fails under the mutation.
+- Gaps skipped (and why):
+  - the code-in-date condition inside the claim's conditional write. It needs a code to run out between the claim's read and its write, a window of milliseconds. The read already refuses an expired code, and a test covers that.
+  - `status: pending` in the shared conditional write. Every spend clears the hash it matches on, so the hash already makes the write single-use, and taking the status out alone changes nothing a test can see.
+  - two copies of the plugin with codes. The helpers find the copy by slug with the same code the link helpers use, which is covered for links.
+  - `timingSafeEqual` itself. `sameHash` is shared with the link and has its own test. A switch to `===` would pass every test, since timing isn't measured here.
+  - a real mail service, proxy, browser, SQL adapter or a person typing from a card: none runs here.
+
 ## 2026-12-03: the exported helpers with several copies, a plugin that is off, writes with no transaction
 
 - Promises changed or added: `lookupOffer` and `answerOffer` reach only the collection the caller names, and refuse a call that names none on a site with several copies; a plugin that is off starts without asking the database for a transaction; a send or a withdrawal with no transaction is refused, with nothing written and no email, unless `allowNoTransactions` is `true`; `onEvent` hears `created` inside the transaction.

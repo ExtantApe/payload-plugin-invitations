@@ -1,7 +1,7 @@
-import type { Endpoint, PayloadRequest } from 'payload'
+import type { Endpoint, PayloadRequest, Where } from 'payload'
 
 import { keyedHash, sameHash } from './crypto.js'
-import { addressOf, allowTry, closedKey, emit, exactlyTrue, idOf, isReadOnly, secretOf, toInvitation } from './support.js'
+import { addressOf, allowTry, closedKey, emit, exactlyTrue, idOf, isReadOnly, isWriteConflict, secretOf, toInvitation } from './support.js'
 import type { Account, Invitation, Resolved } from './types.js'
 
 /**
@@ -10,10 +10,10 @@ import type { Account, Invitation, Resolved } from './types.js'
  */
 export type InviteResult<T = object> =
   | ({ ok: true } & T)
-  | { ok: false; status: number; error: 'invalid' | 'rate-limited' | 'not-allowed' | 'no-account' | 'wrong-account' | 'read-only' | 'bad-request'; message: string }
+  | { ok: false; status: number; error: 'invalid' | 'rate-limited' | 'not-allowed' | 'no-account' | 'wrong-account' | 'read-only' | 'bad-request' | 'sign-in'; message: string }
 
 const INVALID: InviteResult = { ok: false, status: 404, error: 'invalid', message: 'This invitation link isn’t valid.' }
-const fail = (status: number, error: Extract<InviteResult, { ok: false }>['error'], message: string): InviteResult<never> => ({ ok: false, status, error, message })
+export const fail = (status: number, error: Extract<InviteResult, { ok: false }>['error'], message: string): InviteResult<never> => ({ ok: false, status, error, message })
 
 /** Finds the waiting invitation for a token: by its keyed hash, then again in constant time. Null for anything else. */
 async function findLive(req: PayloadRequest, r: Resolved, token: unknown): Promise<{ raw: Record<string, unknown>; hash: string } | null> {
@@ -26,9 +26,9 @@ async function findLive(req: PayloadRequest, r: Resolved, token: unknown): Promi
   return { raw, hash }
 }
 
-const NOT_ALLOWED = 'This account can’t take these offers.'
+export const NOT_ALLOWED = 'This account can’t take these offers.'
 const TOO_MANY = 'Too many tries from this address. Try again later.'
-const NO_ADDRESS = 'This request carries no network address the site can count, so it was refused.'
+export const NO_ADDRESS = 'This request carries no network address the site can count, so it was refused.'
 
 /**
  * The refusal for a try the link limit doesn't let through, or null. A try with no address to count is refused by itself.
@@ -48,18 +48,101 @@ export async function lookupInvitation(req: PayloadRequest, r: Resolved, token: 
     if (over) return over
     const live = await findLive(req, r, token)
     if (!live) return INVALID as never
-    const { raw } = live
-    let from: string | null = null
-    const senderId = idOf(raw.invitedBy)
-    if (senderId !== null && r.options.senderLabel) {
-      const sender = await req.payload.findByID({ collection: r.usersSlug as never, id: senderId as never, depth: 0, overrideAccess: true, req }).catch(() => null)
-      if (sender) from = r.options.senderLabel(sender as unknown as Record<string, unknown>) ?? null
-    }
-    const offers = ((raw.offers as Invitation['offers']) ?? []).map((o, index) => ({ index, kind: o.kind, label: o.label ?? o.kind, target: o.target ?? null }))
-    return { ok: true, offer: { name: (raw.name as string) ?? null, note: (raw.note as string) ?? null, from, expires: new Date(String(raw.expires)).toISOString(), offers } }
+    return { ok: true, offer: await offerOf(req, r, live.raw, new Date(String(live.raw.expires)).toISOString()) }
   } catch {
     return INVALID as never
   }
+}
+
+/** What the offer page shows, for a link or a code. `expires` is the link's end, or the code's (null for no end). */
+export async function offerOf<E extends string | null>(req: PayloadRequest, r: Resolved, raw: Record<string, unknown>, expires: E) {
+  let from: string | null = null
+  const senderId = idOf(raw.invitedBy)
+  if (senderId !== null && r.options.senderLabel) {
+    const sender = await req.payload.findByID({ collection: r.usersSlug as never, id: senderId as never, depth: 0, overrideAccess: true, req }).catch(() => null)
+    if (sender) from = r.options.senderLabel(sender as unknown as Record<string, unknown>) ?? null
+  }
+  const offers = ((raw.offers as Invitation['offers']) ?? []).map((o, index) => ({ index, kind: o.kind, label: o.label ?? o.kind, target: o.target ?? null }))
+  return { name: (raw.name as string) ?? null, note: (raw.note as string) ?? null, from, expires, offers }
+}
+
+/** The offers the person took, by position, or null when the list isn't one the offer page could have sent. */
+export function chosenOf(accept: unknown, count: number): Set<number> | null {
+  if (!Array.isArray(accept) || accept.some((i) => !Number.isInteger(i) || i < 0 || i >= count) || new Set(accept).size !== accept.length) return null
+  return new Set<number>(accept as number[])
+}
+
+export const BAD_CHOICE = 'Choose offers from the list, or send an empty list to decline them all.'
+
+/**
+ * Spends an invitation and records the person's answer in one conditional write, then calls `grant` for each offer they
+ * took. `match` holds the conditions that name the link or the code that was used. Returns null when the write matched
+ * nothing, because another answer, a withdrawal or a reissue got there first.
+ */
+export async function spendAndGrant(
+  req: PayloadRequest,
+  r: Resolved,
+  raw: Record<string, unknown>,
+  match: Where[],
+  account: Account | null,
+  chosen: Set<number>,
+  via?: 'code',
+): Promise<InviteResult<{ answers: OfferAnswer[] }> | null> {
+  const invitation = toInvitation(raw)
+  const offers = invitation.offers ?? []
+  // The record holds what the person chose. Whether `grant` then went through is told to the person answering and to
+  // nobody else, so neither the record nor an event says it.
+  const at = new Date().toISOString()
+  const choices = offers.map((offer, index) => ({ index, offer, took: chosen.has(index) }))
+  const history = [
+    ...((raw.history as { at: string; what: string }[]) ?? []),
+    { at, what: 'answered' },
+    ...choices.map((c) => ({ at, what: `offer ${c.took ? 'accepted' : 'declined'}: ${c.offer.kind}` })),
+  ]
+  // A record with a code loses it with the answer, whichever way the answer came, so the link and the code die together.
+  const code = raw.hasCode === true ? { codeHash: null, codeKey: null } : {}
+  let won: unknown
+  try {
+    won = await req.payload.db.updateOne({
+      collection: r.slug as never,
+      where: { and: [{ id: { equals: raw.id } }, { status: { equals: 'pending' } }, ...match] },
+      data: {
+        status: 'answered',
+        tokenHash: null,
+        ...code,
+        liveKey: closedKey(raw.id),
+        answeredAt: at,
+        user: account?.id ?? null,
+        answers: choices.map((c) => ({ kind: c.offer.kind, target: c.offer.target ?? null, status: c.took ? 'accepted' : 'declined', at })),
+        history,
+      },
+      req,
+    })
+  } catch (error) {
+    if (!isWriteConflict(error)) throw error
+    won = null
+  }
+  if (!won) return null
+  const extra = via ? { via } : {}
+  await emit(req, r, { type: 'answered', invitation: raw.id as string, actor: account?.id ?? null, ...extra })
+
+  const answers: OfferAnswer[] = []
+  for (const { index, offer, took } of choices) {
+    await emit(req, r, { type: took ? 'offerAccepted' : 'offerDeclined', invitation: raw.id as string, actor: account?.id ?? null, offer: offer.kind, ...extra })
+    if (!took) {
+      answers.push({ index, kind: offer.kind, status: 'declined' })
+      continue
+    }
+    try {
+      await r.options.grant({ req, invitation, offer, user: account! })
+      answers.push({ index, kind: offer.kind, status: 'accepted' })
+    } catch {
+      // The person who answered is told this offer was refused, with no reason, so they know what they did not get.
+      // Nothing of the error is passed on. The invitation stays spent and the other offers carry on.
+      answers.push({ index, kind: offer.kind, status: 'refused' })
+    }
+  }
+  return { ok: true, answers }
 }
 
 /**
@@ -85,10 +168,8 @@ export async function answerInvitation(req: PayloadRequest, r: Resolved, input: 
     const invitation = toInvitation(raw)
     const offers = invitation.offers ?? []
 
-    const accept = input.accept
-    if (!Array.isArray(accept) || accept.some((i) => !Number.isInteger(i) || i < 0 || i >= offers.length) || new Set(accept).size !== accept.length)
-      return fail(400, 'bad-request', 'Choose offers from the list, or send an empty list to decline them all.')
-    const chosen = new Set<number>(accept as number[])
+    const chosen = chosenOf(input.accept, offers.length)
+    if (!chosen) return fail(400, 'bad-request', BAD_CHOICE)
 
     // The account is the one that owns the invited address, because opening the link shows the person holds the mailbox.
     const found = await req.payload.find({ collection: r.usersSlug as never, where: { email: { equals: String(raw.email).toLowerCase() } }, limit: 1, pagination: false, depth: 0, overrideAccess: true, req })
@@ -105,56 +186,15 @@ export async function answerInvitation(req: PayloadRequest, r: Resolved, input: 
     }
 
     // Spend the link, and record the person's answer, in one conditional write. Nothing before this point changed anything, so
-    // a refusal above leaves the link alive. The record holds what the person chose. Whether `grant` then went through is
-    // told to the person answering and to nobody else, so neither the record nor an event says it.
-    const now = new Date()
-    const at = now.toISOString()
-    const choices = offers.map((offer, index) => ({ index, offer, took: chosen.has(index) }))
-    const history = [
-      ...((raw.history as { at: string; what: string }[]) ?? []),
-      { at, what: 'answered' },
-      ...choices.map((c) => ({ at, what: `offer ${c.took ? 'accepted' : 'declined'}: ${c.offer.kind}` })),
-    ]
-    const won = await req.payload.db.updateOne({
-      collection: r.slug as never,
-      where: { and: [{ id: { equals: raw.id } }, { status: { equals: 'pending' } }, { tokenHash: { equals: hash } }, { expires: { greater_than: at } }] },
-      data: {
-        status: 'answered',
-        tokenHash: null,
-        liveKey: closedKey(raw.id),
-        answeredAt: at,
-        user: account?.id ?? null,
-        answers: choices.map((c) => ({ kind: c.offer.kind, target: c.offer.target ?? null, status: c.took ? 'accepted' : 'declined', at })),
-        history,
-      },
-      req,
-    })
-    if (!won) return INVALID as never
-    await emit(req, r, { type: 'answered', invitation: raw.id as string, actor: account?.id ?? null })
-
-    const answers: OfferAnswer[] = []
-    for (const { index, offer, took } of choices) {
-      await emit(req, r, { type: took ? 'offerAccepted' : 'offerDeclined', invitation: raw.id as string, actor: account?.id ?? null, offer: offer.kind })
-      if (!took) {
-        answers.push({ index, kind: offer.kind, status: 'declined' })
-        continue
-      }
-      try {
-        await r.options.grant({ req, invitation, offer, user: account! })
-        answers.push({ index, kind: offer.kind, status: 'accepted' })
-      } catch {
-        // The person who answered is told this offer was refused, with no reason, so they know what they did not get.
-        // Nothing of the error is passed on. The link stays spent and the other offers carry on.
-        answers.push({ index, kind: offer.kind, status: 'refused' })
-      }
-    }
-    return { ok: true, answers }
+    // a refusal above leaves the link alive.
+    const result = await spendAndGrant(req, r, raw, [{ tokenHash: { equals: hash } }, { expires: { greater_than: new Date().toISOString() } }], account, chosen)
+    return result ?? (INVALID as never)
   } catch {
     return INVALID as never
   }
 }
 
-async function bodyOf(req: PayloadRequest): Promise<Record<string, unknown>> {
+export async function bodyOf(req: PayloadRequest): Promise<Record<string, unknown>> {
   try {
     const body = await (req as unknown as { json: () => Promise<unknown> }).json()
     return body && typeof body === 'object' ? (body as Record<string, unknown>) : {}
@@ -163,7 +203,7 @@ async function bodyOf(req: PayloadRequest): Promise<Record<string, unknown>> {
   }
 }
 
-const reply = (result: InviteResult<object>) =>
+export const reply = (result: InviteResult<object>) =>
   Response.json(result.ok ? result : { error: result.error, message: result.message }, { status: result.ok ? 200 : result.status, headers: { 'Cache-Control': 'no-store' } })
 
 /** POST `<slug>/offer` with `{ token }`. The token travels in the body, never in the address. */

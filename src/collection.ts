@@ -2,11 +2,31 @@ import type { CollectionAfterChangeHook, CollectionAfterReadHook, CollectionBefo
 
 import { keyedHash, newToken } from './crypto.js'
 import { answerEndpoint, offerEndpoint } from './answer.js'
-import { ALREADY_WAITING, NO_TRANSACTION, allowTry, closedKey, emit, exactlyTrue, idOf, isReadOnly, isTaken, isTransactionId, isWriteConflict, refuse, secretOf, toInvitation, withdrawSeam } from './support.js'
+import { claimEndpoint, codeEndpoint, codeFields, reissueEndpoint } from './codes.js'
+import { queueSend } from './send.js'
+import {
+  ALREADY_WAITING,
+  NO_TRANSACTION,
+  allowTry,
+  closedKey,
+  emit,
+  exactlyTrue,
+  idOf,
+  isReadOnly,
+  isTaken,
+  isTransactionId,
+  isWaiting,
+  isWriteConflict,
+  refuse,
+  secretOf,
+  toInvitation,
+  waitingWhere,
+  withdrawSeam,
+} from './support.js'
 import type { Invitation, Resolved } from './types.js'
 
-/** The plain token on its way from the save to `send`, kept beside the request and never on it. */
-const tokens = new WeakMap<object, Map<string, string>>()
+/** The plain token, and the plain code when codes are on, on their way from the save to `send`, kept beside the request and never on it. */
+const tokens = new WeakMap<object, Map<string, { token: string; code?: string }>>()
 
 /** Filters that only fit a map point. Payload passes them to the database, which fails on any other field. */
 const GEO = new Set(['near', 'within', 'intersects'])
@@ -33,7 +53,6 @@ async function loadOne(req: Parameters<NonNullable<CollectionConfig['access']>['
 export function invitationsCollection(r: Resolved): CollectionConfig {
   const o = r.options
   const enabled = o.enabled !== false
-  const isWaiting = (doc: Record<string, unknown>, now: Date) => doc.status === 'pending' && new Date(String(doc.expires)).getTime() > now.getTime()
   const kinds = new Map(o.offers.map((k) => [k.value, k]))
   const manages = (req: never, doc: Invitation) => (o.canManage ? exactlyTrue(() => o.canManage!({ req, doc })) : Promise.resolve(false))
 
@@ -72,7 +91,7 @@ export function invitationsCollection(r: Resolved): CollectionConfig {
       try {
         won = await req.payload.db.updateOne({
           collection: r.slug as never,
-          where: { and: [{ id: { equals: original.id } }, { status: { equals: 'pending' } }, { expires: { greater_than: now.toISOString() } }] },
+          where: { and: [{ id: { equals: original.id } }, waitingWhere(now)] },
           data: { status: 'withdrawn' },
           req,
         })
@@ -126,7 +145,7 @@ export function invitationsCollection(r: Resolved): CollectionConfig {
     // they sent themselves or may read as staff. Another sender's invitation is never given away here.
     const waiting = await req.payload.find({
       collection: r.slug as never,
-      where: { and: [{ email: { equals: email } }, { status: { equals: 'pending' } }, { expires: { greater_than: now.toISOString() } }] },
+      where: { and: [{ email: { equals: email } }, waitingWhere(now)] },
       pagination: false,
       depth: 0,
       overrideAccess: true,
@@ -152,14 +171,17 @@ export function invitationsCollection(r: Resolved): CollectionConfig {
     }
 
     const token = newToken()
-    const mine = tokens.get(req) ?? new Map<string, string>()
-    mine.set(email, token)
+    // With codes on, the invitation gets a code beside its link. Only its two keyed hashes are stored.
+    const code = r.codes ? await codeFields(req, r, now) : null
+    const mine = tokens.get(req) ?? new Map<string, { token: string; code?: string }>()
+    mine.set(email, code ? { token, code: code.code } : { token })
     tokens.set(req, mine)
 
-    // Dates belong to the server too.
-    const { createdAt: _c, updatedAt: _u, ...given } = input
+    // Dates belong to the server too. The code's fields are the server's, whatever came in.
+    const { createdAt: _c, updatedAt: _u, hasCode: _h, codeExpires: _e, codeHash: _ch, codeKey: _ck, ...given } = input
     return {
       ...given,
+      ...(code ? code.fields : {}),
       delivery: 'email',
       email,
       offers: stamped,
@@ -179,64 +201,28 @@ export function invitationsCollection(r: Resolved): CollectionConfig {
     const db = req.payload.db
     if (operation === 'create') {
       const mine = tokens.get(req)
-      const token = mine?.get(String(doc.email))
+      const plain = mine?.get(String(doc.email))
       mine?.delete(String(doc.email))
       if (mine?.size === 0) tokens.delete(req)
       await emit(req, r, { type: 'created', invitation: doc.id })
-      if (!token) return doc
-      const url = typeof o.linkUrl === 'function' ? o.linkUrl(token) : `${o.linkUrl}${o.linkUrl.includes('?') ? '&' : '?'}token=${encodeURIComponent(token)}`
-      const invitation = toInvitation(doc)
-      // The email goes out once the save is certain. Inside a transaction, Payload's own or the host's, that is after the
-      // commit, and a rollback sends nothing. `later` is the request without the finished transaction. With no transaction
-      // the save is already in the database, so the email goes out here. Only a host that passed `allowNoTransactions: true`
-      // gets that far, because the hook before the save refuses a send with no transaction for everyone else. A database
-      // without transactions can leave a pending null or an empty object as the request's transaction id, and neither one
-      // counts as a transaction.
-      const deliver = async (later: PayloadRequest) => {
-        let what = 'sent'
-        try {
-          await o.send({ req: later, invitation, url })
-          await emit(later, r, { type: 'sent', invitation: doc.id })
-        } catch {
-          what = 'sending failed'
-          await emit(later, r, { type: 'sendFailed', invitation: doc.id, reason: 'send-threw' })
-        }
-        try {
-          const fresh = (await db.findOne({ collection: r.slug as never, where: { id: { equals: doc.id } }, req: later })) as { history?: { at: string; what: string }[] } | null
-          await db.updateOne({ collection: r.slug as never, id: doc.id, data: { history: [...(fresh?.history ?? []), { at: new Date().toISOString(), what }] }, req: later })
-        } catch {
-          later.payload.logger.error('payload-plugin-invitations: the history line for a send could not be saved')
-        }
-      }
-      const transaction = await req.transactionID
-      if (r.afterCommit.watched && isTransactionId(transaction)) {
-        const outside = new Proxy(req, {
-          get: (target, key) => {
-            if (key === 'transactionID') return undefined
-            const value = Reflect.get(target, key, target) as unknown
-            return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value
-          },
-        })
-        const waiting = r.afterCommit.waiting
-        waiting.set(String(transaction), [...(waiting.get(String(transaction)) ?? []), () => deliver(outside)])
-      } else {
-        await deliver(req)
-      }
+      if (!plain) return doc
+      await queueSend(req, r, doc, plain.token, plain.code)
       return doc
     }
     if (operation === 'update' && previousDoc?.status === 'pending' && doc.status === 'withdrawn') {
-      // The hashes are cleared as part of the withdrawal, so the link stops working at once.
+      // The hashes are cleared as part of the withdrawal, so the link and the code stop working at once.
       const history = [...((doc.history as { at: string; what: string }[]) ?? []), { at: new Date().toISOString(), what: 'withdrawn' }]
-      await db.updateOne({ collection: r.slug as never, id: doc.id, data: { tokenHash: null, liveKey: closedKey(doc.id), history }, req })
+      const code = previousDoc?.hasCode === true ? { codeHash: null, codeKey: null } : {}
+      await db.updateOne({ collection: r.slug as never, id: doc.id, data: { tokenHash: null, ...code, liveKey: closedKey(doc.id), history }, req })
       await emit(req, r, { type: 'withdrawn', invitation: doc.id })
       return { ...doc, history }
     }
     return doc
   }
 
-  /** A waiting record past its date reads as expired. Nothing is written. */
+  /** A waiting record whose link and code are both past their dates reads as expired. Nothing is written. */
   const afterRead: CollectionAfterReadHook = ({ doc }) => {
-    if (doc && doc.status === 'pending' && doc.expires && new Date(String(doc.expires)).getTime() <= Date.now()) return { ...doc, status: 'expired' }
+    if (doc && doc.status === 'pending' && doc.expires && !isWaiting(doc, new Date())) return { ...doc, status: 'expired' }
     return doc
   }
 
@@ -314,7 +300,7 @@ export function invitationsCollection(r: Resolved): CollectionConfig {
       },
     },
     hooks: { beforeOperation: [beforeOperation], beforeChange: [beforeChange], afterChange: [afterChange], afterRead: [afterRead], afterOperation: [afterOperation as never], afterError: [afterError as never] },
-    endpoints: [offerEndpoint(r), answerEndpoint(r)],
+    endpoints: [offerEndpoint(r), answerEndpoint(r), ...(r.codes ? [codeEndpoint(r), claimEndpoint(r), reissueEndpoint(r)] : [])],
     fields: [
       { name: 'delivery', type: 'select', defaultValue: 'email', options: [{ label: 'Email link', value: 'email' }], access: { update: () => false } },
       { name: 'email', type: 'email', index: true, access: { update: () => false } },
@@ -369,7 +355,13 @@ export function invitationsCollection(r: Resolved): CollectionConfig {
           { name: 'what', type: 'text' },
         ],
       },
+      // With codes on: whether this invitation has a code, and when it ends (empty for no end).
+      { name: 'hasCode', type: 'checkbox', access: serverOnly },
+      { name: 'codeExpires', type: 'date', access: serverOnly },
       { name: 'tokenHash', type: 'text', index: true, hidden: true, access: { read: () => false, create: () => false, update: () => false } },
+      // The code's two keyed hashes: of its first part, to find the record, and of the whole code, to compare.
+      { name: 'codeKey', type: 'text', index: true, hidden: true, access: { read: () => false, create: () => false, update: () => false } },
+      { name: 'codeHash', type: 'text', hidden: true, access: { read: () => false, create: () => false, update: () => false } },
       // One live record per sender and address. A keyed hash while the invitation waits, `closed:<id>` after.
       { name: 'liveKey', type: 'text', unique: true, hidden: true, access: { read: () => false, create: () => false, update: () => false } },
       ...(o.overrides?.fields ?? []).map((f) => ({ ...f, access: { ...(f as { access?: object }).access, update: () => false } }) as never),
