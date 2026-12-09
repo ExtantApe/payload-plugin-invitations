@@ -78,8 +78,8 @@ const READ_ONLY = 'This session is read-only, so nothing was changed.'
 /**
  * A code that matched in full. Its two tries can be given back: once the whole code matches, every path gives back the
  * try against the code, so nobody who knows its first part can count what happened to it, such as a claim refused for an
- * account the host holds back. The address try is given back on every path but one, a signed-out claim with the wrong
- * address, so that guessing someone's address with a known code stays limited per address.
+ * account the host holds back. The one exception is a signed-out claim with the wrong address, which keeps both tries
+ * spent, so guessing someone's address with a known code stays limited per code and per network address.
  */
 type Found = { raw: Record<string, unknown>; hash: string; giveBackCode: () => Promise<void>; giveBackAddress: () => Promise<void> }
 
@@ -168,14 +168,12 @@ export async function claimCodeInvitation(req: PayloadRequest, r: Resolved, inpu
     const found = await findCode(req, r, input.code)
     if (refused(found)) return found
     const { raw, hash } = found
-    // The whole code matched, so its try comes back whatever happens next.
+    // The whole code matched. Its tries come back on every path but one: a signed-out claim with the wrong address keeps
+    // both spent, so guessing an address with a known code is limited per code and per network address.
+    if (!signedIn && String(raw.email ?? '').toLowerCase() !== email) return DEAD as never
     await found.giveBackCode()
-    if (!signedIn) {
-      if (String(raw.email ?? '').toLowerCase() !== email) return DEAD as never
-      await found.giveBackAddress()
-      return fail(401, 'sign-in', SIGN_IN)
-    }
     await found.giveBackAddress()
+    if (!signedIn) return fail(401, 'sign-in', SIGN_IN)
     if (signedIn.collection !== r.usersSlug) return fail(403, 'wrong-account', 'Sign in with your own account on this site, then enter the code again.')
     const sender = idOf(raw.invitedBy)
     if (sender !== null && String(sender) === String(signedIn.id)) return DEAD as never

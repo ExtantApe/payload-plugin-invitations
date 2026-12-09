@@ -1,6 +1,6 @@
 # Invitation codes: design for 0.2.0
 
-Written 2026-12-08, before the code (task K931). Codes are an addition beside the emailed link. The owner's ruling, relayed by the chief of staff on 2026-12-08: invites stay in this standalone plugin. The asks below come from a proposal from the Captive Origins side. Where the owner decided a point it says so.
+Written 2026-12-08, before the code (task K931). Codes are an addition beside the emailed link. On keeping invites in this standalone plugin, the owner's words (bottle 00487, relayed by Simon): "Recommended but don't they already exist?" See `docs/decisions.md`. The asks below come from a proposal from the Captive Origins side. Where the owner decided a point it says so.
 
 ## The shape in one paragraph
 
@@ -8,7 +8,7 @@ A host turns codes on with `codes: {}`. From then on every new invitation still 
 
 ## Each ask, the choice and why
 
-**A code lasts until used ([owner]).** New option `codes.lifetimeDays`. Left out, a code has no end date and works until the invitation is answered or withdrawn. A host can set a number of days. Emailed links keep `linkDays`, 7 by default, and the two are set apart. This is written as a proposal that follows the ruling "until used". The record gains `hasCode` and `codeExpires` (empty when the code has no end). A record waits while it is pending and either its link or its code still works. It reads `expired` only when both have run out.
+**A code lasts until used ([owner]: "Until used (Recommended)", bottle 00487, see `docs/decisions.md`; "a code lasts until used" is a paraphrase).** New option `codes.lifetimeDays`. Left out, a code has no end date and works until the invitation is answered or withdrawn. A host can set a number of days. Emailed links keep `linkDays`, 7 by default, and the two are set apart. This is written as a proposal that follows the ruling "until used". The record gains `hasCode` and `codeExpires` (empty when the code has no end). A record waits while it is pending and either its link or its code still works. It reads `expired` only when both have run out.
 
 Cost: with the default, an invitation with a code waits until someone answers or withdraws it. The one-waiting-invitation rule per sender and address holds for that whole time, so a sender who wants to send again withdraws first.
 

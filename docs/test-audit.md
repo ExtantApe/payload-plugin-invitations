@@ -2,6 +2,13 @@
 
 Kept by this repo's owning session, per `~/Code/CLAUDE.md`, "Test self-audits". Newest first.
 
+## 2026-12-08: round 2 of the security review (PR 4)
+
+- Promise changed: a signed-out claim with the wrong address keeps both tries spent, so wrong-address guesses with a known code pause it after the daily count.
+- Covered (188 tests, 4 added): `keeps both tries spent on a signed-out claim with the wrong address` (three wrong addresses from three network addresses, then the right address from a fourth reads 429; committed failing before the fix); `keeps the address try spent on a wrong address too`; `gives the address try back on a signed-out claim with the right address`; `gives the address try back on a signed-in claim that is refused` (six tries each from one network address against a limit of four). The wrong-address equality case left the round 1 test, since that path no longer refunds.
+- Mutation checks, `test/codes.test.ts` run each time, a test failed each time: the address refund taken out (the 401 and signed-in refund tests); the wrong-address refusal moved after the refunds (both wrong-address tests); the code refund taken out (the round 1 tries-left test).
+- Gaps skipped: none new.
+
 ## 2026-12-08: the security review of invitation codes (PR 4)
 
 - Promises changed: once the whole code matches, both tries are given back on every path (the address try stays spent only for a signed-out claim with the wrong address); `canAccept` is asked about a decline by code, about every offer; a made-up well-formed code is counted on its first part and pauses like a real one; unknown keys in `codes` stop the start.
