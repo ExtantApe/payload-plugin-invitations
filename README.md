@@ -24,6 +24,16 @@ Invitations for Payload: invite people by an emailed link that works once, with 
 
 Access passes only on an exact `true` from your functions. A function that throws, rejects or returns anything else counts as no.
 
+## Works with
+
+**Needs:** Payload `^3.80.0` as a peer dependency, a database with transactions, and an email `send` function you write. No other EXTANT APE plugin is required, and none is imported.
+
+**Works with:**
+- **Audit Trail:** `onEvent` is a plain function that receives each step, so Audit Trail's `fromPluginEvent` can adapt it in one line, as it does for Age Gate, MFA, Hats and Guardians. The two haven't been wired together in a test yet.
+- **Your own roles, memberships and seats:** the plugin grants nothing. Your `grant` function adds the role, membership or seat under your own rules, so any plugin that holds those can sit behind it.
+
+**Color Theory:** no link. The plugin has no screens of its own.
+
 ## Install
 
 ```sh
