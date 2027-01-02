@@ -2,6 +2,12 @@
 
 Kept by this repo's owning session, per `~/Code/CLAUDE.md`, "Test self-audits". Newest first.
 
+## 2027-01-01: a link answer and unconfirmed accounts (0.2.1)
+
+- Promise: with `auth.verify` on the users collection, an offer taken by link reaches only an account whose `_verified` is exactly `true`; without it, the address alone decides.
+- Covered (`test/answer.test.ts`, 3 new): signed-out accept over REST and the Local API with an unconfirmed account reads `unverified`, grants nothing, sends no answer event and leaves the link alive, then succeeds once the account is confirmed; a decline with an unconfirmed account stores no account; a collection without `auth.verify` ignores a stray `_verified: false`. The two verify-on tests failed with the check taken out.
+- Gaps skipped (and why): a signed-in unconfirmed account (Payload's own login refuses it with `auth.verify`; if a custom strategy signs one in, the same check refuses it, untested); codes (a claim binds to the signed-in account, not by address).
+
 ## 2026-12-08: the review of PR 5 (K1168)
 
 - Promise added: a `codeDaily` rule that is nonsense or allows fewer than one try, and a counter whose insert fails for any reason but a taken slot, refuse every code, the right one too.
