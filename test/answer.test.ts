@@ -612,3 +612,78 @@ describe('the answer and a host transaction', () => {
     expect(seen[0]).toMatchObject({ pagination: false, limit: 1 })
   })
 })
+
+describe('accounts on a users collection that verifies email', () => {
+  it('gives an offer only to an account whose address is confirmed, and keeps the link alive until it is', async () => {
+    await withSite(
+      { limits: { link: { max: 10_000 }, send: { max: 10_000 } } },
+      async (site) => {
+        const staff = await site.make('staff@example.com', { staff: true, _verified: true })
+        const held = await site.make('held@example.com')
+        expect((await site.payload.findByID({ collection: 'users', id: held.id as never, overrideAccess: true }))._verified).toBe(false)
+        await site.invite(staff, { email: 'held@example.com' })
+        const token = site.sent[0]!.token
+        const rest = await site.call('/invitations/answer', { body: { token, accept: [0] } })
+        expect(rest.status).toBe(409)
+        expect(rest.json.error).toBe('unverified')
+        expect(await answerOffer(await createLocalReq({}, site.payload), { token, accept: [0] })).toMatchObject({ ok: false, error: 'unverified' })
+        expect(site.grants).toHaveLength(0)
+        expect(site.events.filter((e) => e.type === 'answered')).toHaveLength(0)
+        expect((await site.call('/invitations/offer', { body: { token } })).status).toBe(200)
+
+        await site.payload.update({ collection: 'users', id: held.id as never, data: { _verified: true } as never, overrideAccess: true })
+        const ok = await site.call('/invitations/answer', { body: { token, accept: [0] } })
+        expect(ok.status).toBe(200)
+        expect(site.grants).toEqual([expect.objectContaining({ kind: 'member', user: String(held.id) })])
+      },
+      { verify: true },
+    )
+  })
+
+  it('records a decline with no account when the account at the address is unconfirmed', async () => {
+    await withSite(
+      { limits: { link: { max: 10_000 }, send: { max: 10_000 } } },
+      async (site) => {
+        const staff = await site.make('staff@example.com', { staff: true, _verified: true })
+        await site.make('held@example.com')
+        const inv = await site.invite(staff, { email: 'held@example.com' })
+        const res = await site.call('/invitations/answer', { body: { token: site.sent[0]!.token, accept: [] } })
+        expect(res.status).toBe(200)
+        expect((await site.stored(inv.id))!.user ?? null).toBeNull()
+        expect(site.events.filter((e) => e.type === 'answered').map((e) => (e as { actor?: unknown }).actor)).toEqual([null])
+        expect(site.grants).toHaveLength(0)
+      },
+      { verify: true },
+    )
+  })
+
+  it('treats an account with no `_verified` value as unconfirmed, as after verify was turned on over older sign-ups', async () => {
+    await withSite(
+      { limits: { link: { max: 10_000 }, send: { max: 10_000 } } },
+      async (site) => {
+        const staff = await site.make('staff@example.com', { staff: true, _verified: true })
+        const old = await site.make('old@example.com')
+        const users = (site.payload.db as unknown as { collections: Record<string, { updateOne: (f: object, u: object) => Promise<unknown> }> }).collections.users!
+        await users.updateOne({ _id: old.id }, { $unset: { _verified: 1 } })
+        expect((await site.payload.findByID({ collection: 'users', id: old.id as never, overrideAccess: true }))._verified ?? null).toBeNull()
+        await site.invite(staff, { email: 'old@example.com' })
+        const token = site.sent[0]!.token
+        const res = await site.call('/invitations/answer', { body: { token, accept: [0] } })
+        expect(res.status).toBe(409)
+        expect(res.json.error).toBe('unverified')
+        expect(site.grants).toHaveLength(0)
+        expect((await site.call('/invitations/offer', { body: { token } })).status).toBe(200)
+      },
+      { verify: true },
+    )
+  })
+
+  it('matches on the address alone when the users collection does not verify email', async () => {
+    // The main site has no `auth.verify`. A stray `_verified: false` in a row changes nothing there.
+    await h.invite(ann, { email: 'dan@example.com' })
+    await h.payload.db.updateOne({ collection: 'users', where: { id: { equals: dan.id } }, data: { _verified: false } as never })
+    const res = await h.call('/invitations/answer', { body: { token: h.sent[0]!.token, accept: [0] } })
+    expect(res.status).toBe(200)
+    expect(h.grants).toEqual([expect.objectContaining({ user: String(dan.id) })])
+  })
+})

@@ -32,8 +32,8 @@ export async function withSite<T>(over: Partial<InvitationsOptions>, run: (site:
   }
 }
 
-/** How the made-up host is set up around the plugin: a database with transactions turned off, or more plugins on the same database. */
-export type Host = { transactions?: false; plugins?: Plugin[] }
+/** How the made-up host is set up around the plugin: a database with transactions turned off, more plugins on the same database, or a users collection that verifies email. */
+export type Host = { transactions?: false; plugins?: Plugin[]; verify?: true }
 
 export async function startSite(over: Partial<InvitationsOptions> = {}, host: Host = {}) {
   const folder = await mkdtemp(join(tmpdir(), 'invitations-test-'))
@@ -78,7 +78,7 @@ export async function startSite(over: Partial<InvitationsOptions> = {}, host: Ho
       typescript: { autoGenerate: false },
       db: { ...db, init: (args) => (adapter = db.init(args)) as never },
       collections: [
-        { slug: 'users', auth: true, fields: [{ name: 'staff', type: 'checkbox' }, { name: 'nick', type: 'text' }] },
+        { slug: 'users', auth: host.verify ? { verify: true } : true, fields: [{ name: 'staff', type: 'checkbox' }, { name: 'nick', type: 'text' }] },
         {
           slug: 'teams',
           // Staff read every team. Anyone else signed in reads the ones that aren't hidden.
@@ -129,7 +129,7 @@ export async function startSite(over: Partial<InvitationsOptions> = {}, host: Ho
   const deleteOn = { value: false }
   const p = payload
   const as = (user: U) => ({ ...user, collection: 'users' }) as never
-  const make = (email: string, extra: Record<string, unknown> = {}) => p.create({ collection: 'users', data: { email, password: PW, ...extra } as never }) as unknown as Promise<U>
+  const make = (email: string, extra: Record<string, unknown> = {}) => p.create({ collection: 'users', data: { email, password: PW, ...extra } as never, disableVerificationEmail: true }) as unknown as Promise<U>
   const refused = async (run: Promise<unknown>) => {
     try {
       await run

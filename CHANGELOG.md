@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1 (2027-01-01)
+
+**Security release: yes. Host action: see below.**
+
+- When the users collection has `auth.verify` on, an answer to an invitation link reaches the account at the invited address only once that account's email is confirmed (`_verified` exactly `true`). Taking an offer with an unconfirmed account there reads 409 `unverified` (new error), nothing is granted, written or sent as an event, and the link stays alive for after the address is confirmed. A decline from such a link is recorded with no account. Users collections without `auth.verify` match on the address alone, as before. Invitation codes are unchanged: a claim binds to the signed-in account and never matches by address. Host action: on a site with `auth.verify`, check who can write `_verified`. Payload lets anyone signed in set it wherever your users collection lets them create or update an account, and the plugin trusts it, so restrict it to staff with field or collection access. Accounts with no `_verified` value (made before `auth.verify` was turned on) count as unconfirmed; staff can set it to true. People invited at an unconfirmed account confirm it first. On a site without `auth.verify`, if accounts can be made without proving the mailbox, have `canAccept` refuse the ones your site hasn't confirmed. Tested: 196 tests on an in-memory MongoDB replica set, one file at a time, 4 of them new; the verify-on tests failed before the change and pass after; typecheck passes. Not tested: a live site, a real mail service, a database other than MongoDB, a custom auth strategy that signs in an unconfirmed account, and `npm run build`.
+
 ## 0.2.0 (2026-12-09)
 
 **Security release: no. Host action: none unless you turn codes on.**

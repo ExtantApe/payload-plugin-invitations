@@ -10,7 +10,7 @@ import type { Account, Invitation, Resolved } from './types.js'
  */
 export type InviteResult<T = object> =
   | ({ ok: true } & T)
-  | { ok: false; status: number; error: 'invalid' | 'rate-limited' | 'not-allowed' | 'no-account' | 'wrong-account' | 'read-only' | 'bad-request' | 'sign-in'; message: string }
+  | { ok: false; status: number; error: 'invalid' | 'rate-limited' | 'not-allowed' | 'no-account' | 'wrong-account' | 'read-only' | 'bad-request' | 'sign-in' | 'unverified'; message: string }
 
 const INVALID: InviteResult = { ok: false, status: 404, error: 'invalid', message: 'This invitation link isn’t valid.' }
 export const fail = (status: number, error: Extract<InviteResult, { ok: false }>['error'], message: string): InviteResult<never> => ({ ok: false, status, error, message })
@@ -173,12 +173,20 @@ export async function answerInvitation(req: PayloadRequest, r: Resolved, input: 
 
     // The account is the one that owns the invited address, because opening the link shows the person holds the mailbox.
     const found = await req.payload.find({ collection: r.usersSlug as never, where: { email: { equals: String(raw.email).toLowerCase() } }, limit: 1, pagination: false, depth: 0, overrideAccess: true, req })
-    const account = (found.docs[0] as unknown as Account | undefined) ?? null
+    const holder = (found.docs[0] as unknown as (Account & { _verified?: unknown }) | undefined) ?? null
     const signedIn = req.user as { id?: unknown; collection?: string } | null
-    if (signedIn && (!account || signedIn.collection !== r.usersSlug || String(signedIn.id) !== String(account.id)))
+    if (signedIn && (!holder || signedIn.collection !== r.usersSlug || String(signedIn.id) !== String(holder.id)))
       return fail(403, 'wrong-account', 'You’re signed in as someone else. Sign out and open the link again.')
-    if (chosen.size > 0 && !account) return fail(409, 'no-account', 'There’s no account for this address yet. Sign up first, then open the link again.')
-    if (account && idOf(raw.invitedBy) !== null && String(idOf(raw.invitedBy)) === String(account.id)) return INVALID as never
+    if (chosen.size > 0 && !holder) return fail(409, 'no-account', 'There’s no account for this address yet. Sign up first, then open the link again.')
+    if (holder && idOf(raw.invitedBy) !== null && String(idOf(raw.invitedBy)) === String(holder.id)) return INVALID as never
+    // Where the users collection verifies email, an account owns its address only once that address is confirmed. Holding
+    // the link proves the person holds the mailbox, not that whoever made the account does. An unconfirmed account gets
+    // nothing: taking an offer is refused with the link left alive, and a decline is recorded with no account. Collections
+    // without `auth.verify` match on the address alone, as before.
+    const verifies = Boolean((req.payload.collections[r.usersSlug as never] as { config?: { auth?: { verify?: unknown } } } | undefined)?.config?.auth?.verify)
+    const owns = holder !== null && (!verifies || holder._verified === true)
+    if (chosen.size > 0 && !owns) return fail(409, 'unverified', 'The account for this address hasn’t confirmed its email yet. Confirm it, then open the link again.')
+    const account = owns ? holder : null
 
     if (chosen.size > 0 && r.options.canAccept) {
       // One refusal, whatever the host's reason. Only an exact `true` passes, and nothing the host returned is passed on.
