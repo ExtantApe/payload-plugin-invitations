@@ -5,8 +5,8 @@ Kept by this repo's owning session, per `~/Code/CLAUDE.md`, "Test self-audits". 
 ## 2027-01-01: a link answer and unconfirmed accounts (0.2.1)
 
 - Promise: with `auth.verify` on the users collection, an offer taken by link reaches only an account whose `_verified` is exactly `true`; without it, the address alone decides.
-- Covered (`test/answer.test.ts`, 3 new): signed-out accept over REST and the Local API with an unconfirmed account reads `unverified`, grants nothing, sends no answer event and leaves the link alive, then succeeds once the account is confirmed; a decline with an unconfirmed account stores no account; a collection without `auth.verify` ignores a stray `_verified: false`. The two verify-on tests failed with the check taken out.
-- Gaps skipped (and why): a signed-in unconfirmed account (Payload's own login refuses it with `auth.verify`; if a custom strategy signs one in, the same check refuses it, untested); codes (a claim binds to the signed-in account, not by address).
+- Covered (`test/answer.test.ts`, 4 new): signed-out accept over REST and the Local API with an unconfirmed account reads `unverified`, grants nothing, sends no answer event and leaves the link alive, then succeeds once the account is confirmed; a decline with an unconfirmed account stores no account; an account with no `_verified` value reads `unverified` too (it fails if the check becomes `!== false`); a collection without `auth.verify` ignores a stray `_verified: false`. The two verify-on tests failed with the check taken out.
+- Gaps skipped (and why): a signed-in unconfirmed account (with `auth.verify`, Payload's login refuses only `_verified === false`, and its JWT strategy refuses any account whose `_verified` isn't truthy; its API-key strategy lets one with no value through, and a custom strategy may too; the same check refuses those for a link answer, untested); who may write `_verified` (the host's access rules, not the plugin's; the README tells hosts to restrict it); codes (a claim binds to the signed-in account, not by address).
 
 ## 2026-12-08: the review of PR 5 (K1168)
 

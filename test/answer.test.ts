@@ -657,6 +657,27 @@ describe('accounts on a users collection that verifies email', () => {
     )
   })
 
+  it('treats an account with no `_verified` value as unconfirmed, as after verify was turned on over older sign-ups', async () => {
+    await withSite(
+      { limits: { link: { max: 10_000 }, send: { max: 10_000 } } },
+      async (site) => {
+        const staff = await site.make('staff@example.com', { staff: true, _verified: true })
+        const old = await site.make('old@example.com')
+        const users = (site.payload.db as unknown as { collections: Record<string, { updateOne: (f: object, u: object) => Promise<unknown> }> }).collections.users!
+        await users.updateOne({ _id: old.id }, { $unset: { _verified: 1 } })
+        expect((await site.payload.findByID({ collection: 'users', id: old.id as never, overrideAccess: true }))._verified ?? null).toBeNull()
+        await site.invite(staff, { email: 'old@example.com' })
+        const token = site.sent[0]!.token
+        const res = await site.call('/invitations/answer', { body: { token, accept: [0] } })
+        expect(res.status).toBe(409)
+        expect(res.json.error).toBe('unverified')
+        expect(site.grants).toHaveLength(0)
+        expect((await site.call('/invitations/offer', { body: { token } })).status).toBe(200)
+      },
+      { verify: true },
+    )
+  })
+
   it('matches on the address alone when the users collection does not verify email', async () => {
     // The main site has no `auth.verify`. A stray `_verified: false` in a row changes nothing there.
     await h.invite(ann, { email: 'dan@example.com' })
